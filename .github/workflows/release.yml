@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+          python -m pip install typer rich questionary prompt-toolkit send2trash pyyaml
+
+      - name: 跑测试
+        run: python -m pytest -q
+
+      - name: 打包 exe
+        run: python -m PyInstaller devclean.spec --clean --noconfirm
+
+      - name: 冒烟测试
+        shell: cmd
+        run: |
+          dist\devclean\devclean.exe --version
+          dist\devclean\devclean.exe --help
+
+      - name: 校验版本号与标签一致
+        shell: cmd
+        run: |
+          dist\devclean\devclean.exe --version | findstr "${ github.ref_name }" || (
+            echo 版本号与标签不一致，终止发布
+            exit /b 1
+          )
+
+      - name: 压缩
+        shell: pwsh
+        run: |
+          $tag = "${ github.ref_name }".TrimStart('v')
+          Compress-Archive -Path dist\devclean\devclean.exe -DestinationPath "dist\devclean-win-x64-$tag.zip" -Force
+          Get-FileHash "dist\devclean-win-x64-$tag.zip" -Algorithm SHA256 | Format-List
+
+      - name: 上传制品
+        uses: actions/upload-artifact@v4
+        with:
+          name: devclean-win-x64
+          path: dist/devclean-win-x64-*.zip
+
+      - name: 发布 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/devclean-win-x64-*.zip
+          body: |
+            ## DevClean ${{ github.ref_name }}
+
+            Windows 用户安装：
+
+            ~~~powershell
+            irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
+            ~~~
+
+            或手动下载 devclean-win-x64.zip 解压后把 devclean.exe 放进 PATH。
+
+            SHA256 见构建日志。

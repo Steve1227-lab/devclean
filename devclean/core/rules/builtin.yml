@@ -1,0 +1,138 @@
+# DevClean 内置扫描规则
+# 字段说明：
+#   id          规则唯一标识（用户规则按 id 覆盖）
+#   label       展示名称
+#   category    system / dev_deps / broken_refs
+#   type        path（直接路径）/ glob（通配）/ command（系统命令）/ pkg（包管理器）
+#   path        Windows 路径，支持 %ENV% 变量占位
+#   glob        通配模式（相对于扫描根）
+#   risk        safe / warn / danger
+#   default_selected  是否默认勾选
+#   requires_admin   是否需要管理员权限
+#   needs_size   是否需要计算目录体积
+rules:
+  - id: sys.user_temp
+    label: 用户临时文件
+    category: system
+    type: path
+    path: "%LOCALAPPDATA%\\Temp"
+    risk: safe
+    default_selected: true
+    needs_size: true
+
+  - id: sys.windows_temp
+    label: 系统临时文件
+    category: system
+    type: path
+    path: "C:\\Windows\\Temp"
+    risk: warn
+    default_selected: true
+    needs_size: true
+    requires_admin: true
+
+  - id: sys.crash_dumps
+    label: 崩溃转储
+    category: system
+    type: path
+    path: "%LOCALAPPDATA%\\CrashDumps"
+    risk: safe
+    default_selected: true
+    needs_size: true
+
+  - id: sys.minidump
+    label: 系统小型转储
+    category: system
+    type: path
+    path: "C:\\Windows\\Minidump"
+    risk: warn
+    default_selected: true
+    needs_size: true
+    requires_admin: true
+
+  - id: sys.wer
+    label: Windows 错误报告
+    category: system
+    type: path
+    path: "C:\\ProgramData\\Microsoft\\Windows\\WER"
+    risk: safe
+    default_selected: true
+    needs_size: true
+
+  - id: sys.windows_update_cache
+    label: Windows 更新缓存
+    category: system
+    type: path
+    path: "C:\\Windows\\SoftwareDistribution\\Download"
+    risk: warn
+    default_selected: false
+    needs_size: true
+    requires_admin: true
+
+  - id: sys.thumbnail_cache
+    label: 缩略图缓存
+    category: system
+    type: glob
+    path: "%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer"
+    glob: "thumbcache_*.db"
+    risk: safe
+    default_selected: true
+    needs_size: false
+
+  - id: sys.prefetch
+    label: 预取文件
+    category: system
+    type: path
+    path: "C:\\Windows\\Prefetch"
+    risk: warn
+    default_selected: false
+    needs_size: true
+    requires_admin: true
+
+  - id: sys.windows_old
+    label: 旧系统安装
+    category: system
+    type: path
+    path: "C:\\Windows.old"
+    risk: danger
+    default_selected: false
+    needs_size: true
+    requires_admin: true
+
+  - id: sys.recycle_bin
+    label: 回收站
+    category: system
+    type: command
+    command: "clear_recycle_bin"
+    risk: danger
+    default_selected: false
+    needs_size: false
+
+  - id: sys.dns_cache
+    label: DNS 缓存
+    category: system
+    type: command
+    command: "flush_dns"
+    risk: safe
+    default_selected: false
+    needs_size: false
+    requires_admin: true
+
+  - id: sys.component_store
+    label: 组件存储
+    category: system
+    type: command
+    command: "dism_start_component_cleanup"
+    risk: danger
+    default_selected: false
+    needs_size: false
+    requires_admin: true
+
+  - id: sys.hibernate_file
+    label: 休眠文件
+    category: system
+    type: command
+    command: "disable_hibernation"
+    risk: danger
+    default_selected: false
+    needs_size: false
+    requires_admin: true
