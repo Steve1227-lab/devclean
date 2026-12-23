@@ -51,13 +51,24 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}".TrimStart('v')
           Compress-Archive -Path dist\devclean.exe -DestinationPath "dist\devclean-win-x64-$tag.zip" -Force
-          Get-FileHash "dist\devclean-win-x64-$tag.zip" -Algorithm SHA256 | Format-List
+
+      - name: 生成 SHA256 校验文件
+        shell: pwsh
+        run: |
+          # 安装器会用这个文件校验下载的压缩包，防止被篡改或投毒
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $zip = "dist/devclean-win-x64-$tag.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $name = "devclean-win-x64-$tag.zip"
+          "$hash  $name" | Out-File -FilePath "$zip.sha256" -Encoding ascii -NoNewline
 
       - name: 上传制品
         uses: actions/upload-artifact@v4
         with:
           name: devclean-win-x64
-          path: dist/devclean-win-x64-*.zip
+          path: |
+            dist/devclean-win-x64-*.zip
+            dist/devclean-win-x64-*.zip.sha256
 
       - name: 发布 Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -65,6 +76,7 @@ jobs:
         with:
           files: |
             dist/devclean-win-x64-*.zip
+            dist/devclean-win-x64-*.zip.sha256
           body: |
             ## DevClean ${{ github.ref_name }}
 
@@ -76,4 +88,4 @@ jobs:
 
             或手动下载 devclean-win-x64.zip 解压后把 devclean.exe 放进 PATH。
 
-            SHA256 见构建日志。
+            压缩包的 SHA256 校验值见同名 .sha256 文件，安装器会自动校验。

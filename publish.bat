@@ -7,7 +7,7 @@ rem ============================================
 setlocal
 cd /d "%~dp0"
 
-set "V=0.7.0"
+set "V=0.8.0"
 set "REPO=https://github.com/Steve1227-lab/devclean.git"
 
 where git >nul 2>nul || (

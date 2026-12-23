@@ -55,11 +55,13 @@ irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | 
 
 脚本会：
 
-1. 优先下载 GitHub Release 里的单文件 `devclean.exe`（**不需要装 Python**），
+1. 问 GitHub 要最新版本，跟本地已装的版本比一比：
+   已经是最新就提示后直接退出，版本旧了就升级（没装过就是全新安装）；
+2. 下载 GitHub Release 里的单文件 `devclean.exe`（**不需要装 Python**），
    放到 `%LOCALAPPDATA%\devclean\bin\` 并写入用户 PATH；
-2. 下载失败则回退到 `pipx install devclean`（需要 Python，缺 Python 会用
-   winget 装一个）；
-3. 最后执行 `devclean --version` 验证。
+3. 用 Release 附带的 `.sha256` 文件校验下载的压缩包，
+   **哈希对不上直接中止，什么都不装**；
+4. 最后执行 `devclean --version` 验证。
 
 装完**新开一个 cmd 窗口**，直接就能用：
 
@@ -76,13 +78,21 @@ devclean scan
 > .\install.ps1
 > ```
 
-### 方式二：pipx / uv tool（需要 Python 3.10+）
+### 方式二：从源码装（需要 Python 3.10+）
 
 ```powershell
-pipx install devclean
-# 或
-uv tool install devclean
+pip install https://github.com/Steve1227-lab/devclean/archive/refs/heads/main.zip
 ```
+
+### ⚠️ 关于 PyPI 上的 `devclean`
+
+**PyPI 上名为 `devclean` 的项目不是我们发布的**，那是第三方包，
+而且已经被报告为恶意。**不要装它。**
+
+我们的安装脚本默认只从自己的 GitHub Release 取 exe；
+万一走不到 Release，它会先尝试从我们的 GitHub 源码安装，
+最后才会提示你走 PyPI 那条路——而那条路必须手动输入
+`I-ACCEPT-THE-RISK` 才会真的执行。
 
 ### 方式三：源码开发
 

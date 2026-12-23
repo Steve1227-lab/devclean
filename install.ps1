@@ -1,174 +1,263 @@
-# DevClean 一键安装脚本（Windows PowerShell）
+# DevClean installer (Windows PowerShell 5.1+ and PowerShell 7)
 #
-# 用法（cmd / PowerShell 均可）：
-#   irm https://your.domain/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
 #
-# 先下载再检查后执行（更安全）：
-#   irm https://your.domain/install.ps1 -OutFile install.ps1
-#   notepad install.ps1
-#   .\install.ps1
+# What it does:
+#   1. Ask GitHub for the latest release
+#   2. Compare it with the installed version: upgrade / skip / fresh install
+#   3. Download the single-file exe (no Python needed)
+#   4. Verify the SHA256 checksum published with the release
+#   5. Put devclean.exe on PATH
 #
-# 安装策略（按优先级）：
-#   1. 下载 GitHub Release 里的单文件 exe —— 不需要装 Python
-#   2. 回退到 pipx install devclean —— 需要 Python，走 PyPI
-#
-# 安装完成后直接用：devclean --help
+# This file is intentionally ASCII-only: PowerShell 5.1 reads .ps1 files
+# as ANSI when there is no BOM, so non-ASCII text turns into mojibake.
 
 $ErrorActionPreference = "Stop"
 
-# ===== 需要发布时改成你自己的仓库地址 =====
 $Repo = "https://github.com/Steve1227-lab/devclean"
-# ==========================================
-
 $InstallDir = Join-Path $env:LOCALAPPDATA "devclean\bin"
 $ExePath = Join-Path $InstallDir "devclean.exe"
 
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 function Write-Warn($msg) { Write-Host "!!  $msg" -ForegroundColor Yellow }
 function Write-Ok($msg)   { Write-Host "OK  $msg" -ForegroundColor Green }
+function Write-Err($msg)  { Write-Host "XX  $msg" -ForegroundColor Red }
 
-# --- 0. 已经装过了？ ---
-if (Get-Command devclean -ErrorAction SilentlyContinue) {
-    Write-Ok "已经安装过了："
-    devclean --version
-    exit 0
+function Get-VersionNumber($text) {
+    if ($text -match '(\d+(?:\.\d+)+)') { return $Matches[1] }
+    return $null
 }
 
-# --- 1. 尝试下载单文件 exe ---
-function Install-FromRelease {
-    Write-Step "尝试下载单文件版本（无需 Python）"
+function Compare-Version($a, $b) {
+    # -1 : a < b   0 : equal   1 : a > b
+    $pa = $a.Split('.')
+    $pb = $b.Split('.')
+    $n = [Math]::Max($pa.Count, $pb.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        $x = 0
+        $y = 0
+        if ($i -lt $pa.Count) { $x = [int](($pa[$i] -replace '[^0-9]', '')) }
+        if ($i -lt $pb.Count) { $y = [int](($pb[$i] -replace '[^0-9]', '')) }
+        if ($x -ne $y) {
+            if ($x -lt $y) { return -1 }
+            return 1
+        }
+    }
+    return 0
+}
 
+function Get-InstalledVersion {
+    $candidates = @()
+    if (Test-Path $ExePath) { $candidates += $ExePath }
+    $cmd = Get-Command devclean -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    foreach ($exe in $candidates) {
+        try {
+            $out = & $exe --version 2>$null | Out-String
+            $found = Get-VersionNumber $out
+            if ($found) { return $found }
+        } catch {
+            # ignore unreadable executables
+        }
+    }
+    return $null
+}
+
+function Get-GitHubRelease {
     $api = "$Repo/releases/latest"
-    try {
-        $release = Invoke-RestMethod -Uri $api -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
-    } catch {
-        Write-Warn "无法访问 GitHub Release：$($_.Exception.Message)"
-        return $false
-    }
+    return Invoke-RestMethod -Uri $api -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
+}
 
-    $asset = $release.assets | Where-Object { $_.name -match '^devclean.*\.zip$' } | Select-Object -First 1
-    if (-not $asset) {
-        Write-Warn "Release 里没有找到 devclean 的压缩包"
-        return $false
-    }
+function Get-RemoteFile($url, $outPath) {
+    Invoke-WebRequest -Uri $url -OutFile $outPath -UseBasicParsing -TimeoutSec 300
+}
 
+function Add-ToPath {
+    param([string]$Dir)
+    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $userPath) { $userPath = "" }
+    if ($userPath -notlike "*$Dir*") {
+        [System.Environment]::SetEnvironmentVariable("Path", "$userPath;$Dir", "User")
+    }
+    if ($env:Path -notlike "*$Dir*") {
+        $env:Path = "$env:Path;$Dir"
+    }
+}
+
+function Install-FromRelease($asset, $release) {
+    # Main path: single file exe from our own GitHub release.
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("devclean-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $zipPath = Join-Path $tmp "devclean.zip"
+    $exeInZip = Join-Path $tmp "devclean.exe"
 
     try {
-        Write-Step "下载 $($asset.name)"
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -TimeoutSec 300
-        Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
+        Write-Step "Downloading $($asset.name)"
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 300
 
-        $exe = Get-ChildItem -Path $tmp -Recurse -Filter "devclean.exe" | Select-Object -First 1
-        if (-not $exe) { throw "压缩包里没有 devclean.exe" }
+        # --- checksum ----------------------------------------------------
+        $sumAsset = $release.assets | Where-Object { $_.name -eq ($asset.name + ".sha256") } | Select-Object -First 1
+        if ($sumAsset) {
+            $sumPath = Join-Path $tmp "devclean.zip.sha256"
+            Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing -TimeoutSec 60
+            $expected = ((Get-Content $sumPath -Raw).Trim() -split '\s+')[0].ToLower()
+            $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+            if ($expected -ne $actual) {
+                Write-Err "SHA256 mismatch - the download looks tampered with."
+                Write-Host "  expected: $expected"
+                Write-Host "  actual:   $actual"
+                Write-Host "Nothing was installed."
+                return $false
+            }
+            Write-Ok "Checksum verified"
+        } else {
+            Write-Warn "This release has no checksum file, skipping verification."
+        }
+
+        Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
+        if (-not (Test-Path $exeInZip)) { throw "devclean.exe is missing from the archive" }
 
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-        Copy-Item $exe.FullName $ExePath -Force
-        Write-Ok "已安装到 $ExePath"
+        # An old devclean.exe may still be running and locked on Windows.
+        # Try to remove it first so the upgrade can overwrite it.
+        if (Test-Path $ExePath) {
+            try { Remove-Item $ExePath -Force -ErrorAction Stop } catch { }
+        }
+        Copy-Item $exeInZip $ExePath -Force
+        Add-ToPath -Dir $InstallDir
+        Write-Ok "Installed to $ExePath"
         return $true
     } catch {
-        Write-Warn "下载失败：$($_.Exception.Message)"
+        Write-Err "Release install failed: $($_.Exception.Message)"
+        Write-Host "If devclean is running right now, close it and run this again."
         return $false
     } finally {
         Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-# --- 2. 回退：pipx ---
-function Install-ViaPipx {
-    Write-Step "回退方案：通过 pipx 安装（需要 Python）"
-
+function Install-FromSource {
+    # Safe fallback: install from our own repository, no PyPI involved.
     $python = Get-Command python -ErrorAction SilentlyContinue
     if (-not $python) {
-        Write-Warn "未找到 Python，尝试用 winget 安装 Python 3.12"
-        try {
-            winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements | Out-Null
-            $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
-                        [System.Environment]::GetEnvironmentVariable("Path", "User")
-            $python = Get-Command python -ErrorAction SilentlyContinue
-        } catch {
-            Write-Warn "winget 安装 Python 失败"
-            return $false
-        }
+        Write-Warn "Python not found, skipping the source fallback."
+        return $false
     }
-    if (-not $python) { return $false }
-
-    if (-not (Get-Command pipx -ErrorAction SilentlyContinue)) {
-        Write-Step "安装 pipx"
-        python -m pip install --user pipx | Out-Null
-        python -m pipx ensurepath | Out-Null
-        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "User") + ";" + $env:Path
-    }
-
-    Write-Step "pipx install devclean"
-    & pipx install devclean --force
+    Write-Step "Falling back to installing from the DevClean source tree"
+    $url = "https://github.com/Steve1227-lab/devclean/archive/refs/heads/main.zip"
+    & python -m pip install --user $url
     if ($LASTEXITCODE -ne 0) {
-        Write-Warn "pipx 安装失败（PyPI 上可能还没有发布该包）"
+        Write-Err "Source install failed."
         return $false
     }
     return $true
 }
 
-# --- 3. 写 PATH ---
-function Add-ToPath {
-    param([string]$Dir)
-    Write-Step "把 $Dir 加入用户 PATH"
-    $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not $userPath) { $userPath = "" }
-    if ($userPath -notlike "*$Dir*") {
-        [System.Environment]::SetEnvironmentVariable("Path", "$userPath;$Dir", "User")
-    }
-    # 当前会话也生效
-    if ($env:Path -notlike "*$Dir*") {
-        $env:Path = "$env:Path;$Dir"
-    }
-}
-
-# --- 执行 ---
-$installed = $false
-
-if (Install-FromRelease) {
-    Add-ToPath -Dir $InstallDir
-    $installed = $true
-}
-
-if (-not $installed) {
-    if (Install-ViaPipx) {
-        $installed = $true
-    }
-}
-
-if (-not $installed) {
+function Install-ViaPyPI {
+    # DANGEROUS: the PyPI project named "devclean" is a THIRD PARTY package.
+    # It is not published by us and has been reported as malicious.
+    # Only offered as a last resort, behind an explicit confirmation.
+    Write-Warn "The PyPI project 'devclean' is NOT ours."
+    Write-Warn "It is a third-party package that has been reported as malicious."
+    Write-Warn "Installing it can compromise this machine."
     Write-Host ""
-    Write-Host "自动安装失败。你可以手动选择一种方式：" -ForegroundColor Red
-    Write-Host "  1) 下载单文件版本（推荐，无需 Python）："
-    Write-Host "     $Repo/releases/latest"
-    Write-Host "  2) 自己装 Python 后执行： pipx install devclean"
-    Write-Host "  3) 有源码的话： pip install -e ."
+    try {
+        $answer = Read-Host "Type I-ACCEPT-THE-RISK to install it anyway (anything else aborts)"
+    } catch {
+        Write-Warn "No interactive input, skipping."
+        return $false
+    }
+    if ($answer -ne "I-ACCEPT-THE-RISK") {
+        Write-Warn "Aborted."
+        return $false
+    }
+
+    $pipx = Get-Command pipx -ErrorAction SilentlyContinue
+    if (-not $pipx) {
+        Write-Step "Installing pipx"
+        python -m pip install --user pipx | Out-Null
+        python -m pipx ensurepath | Out-Null
+        $env:Path = [System.Environment]::GetEnvironmentVariable("Path", "User") + ";" + $env:Path
+    }
+    & pipx install devclean --force
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "pipx install failed."
+        return $false
+    }
+    return $true
+}
+
+# --- main ---------------------------------------------------------------
+
+Write-Step "Looking up the latest release"
+
+try {
+    $release = Invoke-RestMethod -Uri "$Repo/releases/latest" -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
+} catch {
+    Write-Err "Cannot reach GitHub: $($_.Exception.Message)"
+    Write-Host ""
+    Write-Host "Manual download instead:" -ForegroundColor Yellow
+    Write-Host "  $Repo/releases/latest"
     exit 1
 }
 
-Write-Host ""
-Write-Step "验证安装"
-$cmd = Get-Command devclean -ErrorAction SilentlyContinue
-if (-not $cmd -and (Test-Path $ExePath)) {
-    Add-ToPath -Dir $InstallDir
-    $cmd = Get-Command devclean -ErrorAction SilentlyContinue
+$tag = [string]$release.tag_name
+$latestVersion = Get-VersionNumber $tag
+if (-not $latestVersion) {
+    Write-Err "Unexpected tag name: $tag"
+    exit 1
 }
 
+$asset = $release.assets | Where-Object { $_.name -match '^devclean.*\.zip$' } | Select-Object -First 1
+if (-not $asset) {
+    Write-Err "No devclean zip found in the latest release."
+    exit 1
+}
+
+$installed = Get-InstalledVersion
+if ($installed) {
+    $cmp = Compare-Version $installed $latestVersion
+    if ($cmp -ge 0) {
+        Write-Ok "Already up to date: v$installed (latest is v$latestVersion)"
+        exit 0
+    }
+    Write-Step "Upgrading v$installed -> v$latestVersion"
+} else {
+    Write-Step "Installing v$latestVersion"
+}
+
+$ok = $false
+if (Install-FromRelease $asset $release) { $ok = $true }
+if (-not $ok) { if (Install-FromSource) { $ok = $true } }
+if (-not $ok) { if (Install-ViaPyPI) { $ok = $true } }
+
+if (-not $ok) {
+    Write-Host ""
+    Write-Host "Automatic install failed. Pick one:" -ForegroundColor Red
+    Write-Host "  1) Download the single file exe (recommended, no Python):"
+    Write-Host "     $Repo/releases/latest"
+    Write-Host "  2) Install from source with Python:"
+    Write-Host "     pip install https://github.com/Steve1227-lab/devclean/archive/refs/heads/main.zip"
+    exit 1
+}
+
+# --- verify -------------------------------------------------------------
+
+Write-Step "Verifying"
+$cmd = Get-Command devclean -ErrorAction SilentlyContinue
+if (-not $cmd) { Add-ToPath -Dir $InstallDir; $cmd = Get-Command devclean -ErrorAction SilentlyContinue }
+
 if ($cmd) {
-    Write-Ok "安装完成！"
+    Write-Ok "Done."
     devclean --version
     Write-Host ""
-    Write-Host "现在可以直接用：" -ForegroundColor Green
-    Write-Host "  devclean              交互式清理"
-    Write-Host "  devclean scan         只扫描不删除"
-    Write-Host "  devclean doctor       诊断失效引用"
+    Write-Host "Try:" -ForegroundColor Green
+    Write-Host "  devclean              interactive cleanup"
+    Write-Host "  devclean scan         scan only, delete nothing"
+    Write-Host "  devclean doctor       find broken references"
     Write-Host ""
-    Write-Host "提示：新开的 cmd 窗口里才能直接用 devclean 命令。"
+    Write-Host "Open a new terminal window before running devclean."
 } else {
-    Write-Ok "安装完成，但当前会话里命令还没进 PATH。"
-    Write-Host "新开一个 cmd 窗口即可使用 devclean。"
+    Write-Ok "Installed, but devclean is not on PATH yet."
+    Write-Host "Open a new terminal window and run: devclean --version"
 }

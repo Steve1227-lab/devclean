@@ -1,0 +1,83 @@
+"""安装器与发布链路的回归测试。
+
+这两个文件是用户直接接触的入口，改坏了会静默地坑人：
+install.ps1 装错版本、或者把投毒的第三方包装到用户机器上。
+"""
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+INSTALL = ROOT / "install.ps1"
+RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
+
+
+def _text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def test_install_script_is_plain_ascii():
+    """PowerShell 5.1 按 ANSI 读无 BOM 的 .ps1，非 ASCII 会变乱码。"""
+    raw = INSTALL.read_bytes()
+    assert not raw.startswith(bytes([239, 187, 191])), "install.ps1 不应带 BOM"
+    raw.decode("ascii")
+
+
+def test_install_script_uses_crlf():
+    raw = INSTALL.read_bytes()
+    crlf = bytes([13, 10])
+    assert crlf in raw, "Windows 上的 .ps1 用 CRLF 更稳"
+
+
+def test_install_script_compares_versions():
+    """装过的机器要按版本升级，而不是看到 devclean 就直接退出。"""
+    text = _text(INSTALL)
+    assert "Compare-Version" in text
+    assert "Already up to date" in text
+    assert "Get-InstalledVersion" in text
+    assert "Already installed" not in text
+
+
+def test_install_script_verifies_sha256():
+    """下载的压缩包必须校验哈希。"""
+    text = _text(INSTALL)
+    assert "Get-FileHash" in text
+    assert "SHA256 mismatch" in text
+    assert ".sha256" in text
+
+
+def test_pypi_fallback_requires_explicit_confirmation():
+    """PyPI 上的 devclean 是第三方恶意包，必须有二次确认。"""
+    text = _text(INSTALL)
+    assert "I-ACCEPT-THE-RISK" in text
+    assert "not ours" in text.lower()
+    assert "malicious" in text.lower()
+    assert text.count("pipx install devclean") == 1
+    body = text.split("function Install-ViaPyPI")[1]
+    assert "Read-Host" in body
+    assert body.index("Read-Host") < body.index("pipx install devclean")
+
+
+def test_safe_source_fallback_exists():
+    """除了危险的那条路，还得有一条安全的回退。"""
+    text = _text(INSTALL)
+    assert "function Install-FromSource" in text
+    assert "archive/refs/heads/main.zip" in text
+    assert (
+        text.index("function Install-FromRelease")
+        < text.index("function Install-FromSource")
+        < text.index("function Install-ViaPyPI")
+    )
+    main = text.split("# --- main ---")[-1]
+    assert (
+        main.index("Install-FromRelease")
+        < main.index("Install-FromSource")
+        < main.index("Install-ViaPyPI")
+    )
+
+
+def test_release_workflow_publishes_checksum():
+    """CI 要生成并上传 .sha256，否则安装器没东西可校验。"""
+    text = _text(RELEASE_YML)
+    assert "Get-FileHash" in text
+    assert ".sha256" in text
+    assert "Out-File" in text
