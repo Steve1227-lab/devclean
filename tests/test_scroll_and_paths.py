@@ -66,7 +66,8 @@ def test_visible_item_indices_respects_order():
 def test_long_path_roundtrip():
     """长路径前缀加上还能去掉。"""
     text = str(long_path("/tmp/x"))
-    assert strip_long_prefix(text).endswith("/tmp/x")
+    # Windows 上分隔符是 \，统一成 / 再比较
+    assert strip_long_prefix(text).replace("\\", "/").endswith("/tmp/x")
 
 
 def test_path_exists_on_normal_path(tmp_path):

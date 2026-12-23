@@ -38,6 +38,31 @@ python -c "import importlib.metadata as m; print(m.version('devclean'))"
 
 ---
 
+## 第 0 步：准备工具（一次性）
+
+**方式一：装 Git（推荐）**
+
+```powershell
+winget install Git.Git
+```
+
+装完**关掉终端重开一个**，验证 `git --version` 有输出。
+
+**方式二：完全不用 Git**
+
+仓库里带了 `publish-api.ps1`，直接调 GitHub REST API 发布
+（建仓库 → 上传全部源码 → 打标签 → 触发 CI），只需要 PowerShell 和网络：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File publish-api.ps1 -Token ghp_xxxxxxxx
+```
+
+Token 需要 `repo` **和** `workflow` 两个权限（缺 `workflow` 的话
+GitHub 会拒绝更新 `.github/workflows/` 里的文件，报
+"refusing to allow a Personal Access Token to create or update workflow"）。
+
+---
+
 ## 第 1 步：建仓库（一次性，5 分钟）
 
 1. 打开 https://github.com/new
@@ -67,7 +92,12 @@ git push -u origin main
 > 推送时会要求登录。GitHub 已不支持密码，用 **Personal Access Token**：
 > GitHub → 右上角头像 → Settings → Developer settings →
 > Personal access tokens → Generate new token (classic) →
-> 勾选 `repo` → 生成后复制，粘贴到密码位置。
+> 勾选 `repo` **和 `workflow`** → 生成后复制，粘贴到密码位置。
+
+> ⚠️ Token 权限改动后 token 字符串会变，记得重新复制。
+> ⚠️ 如果 remote 已经存在：`git remote set-url origin <url>`
+> ⚠️ 如果远程有自动生成的 README 导致 push 被拒：`git push -u origin main --force`
+> ⚠️ 推完之后记得把 token 撤销：https://github.com/settings/tokens
 
 ## 第 3 步：打标签，触发自动构建
 
