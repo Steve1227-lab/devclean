@@ -35,13 +35,13 @@ jobs:
       - name: 冒烟测试
         shell: cmd
         run: |
-          dist\devclean\devclean.exe --version
-          dist\devclean\devclean.exe --help
+          dist\devclean.exe --version
+          dist\devclean.exe --help
 
       - name: 校验版本号与标签一致
         shell: cmd
         run: |
-          dist\devclean\devclean.exe --version | findstr "${ github.ref_name }" || (
+          dist\devclean.exe --version | findstr "${{ github.ref_name }}" || (
             echo 版本号与标签不一致，终止发布
             exit /b 1
           )
@@ -49,8 +49,8 @@ jobs:
       - name: 压缩
         shell: pwsh
         run: |
-          $tag = "${ github.ref_name }".TrimStart('v')
-          Compress-Archive -Path dist\devclean\devclean.exe -DestinationPath "dist\devclean-win-x64-$tag.zip" -Force
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          Compress-Archive -Path dist\devclean.exe -DestinationPath "dist\devclean-win-x64-$tag.zip" -Force
           Get-FileHash "dist\devclean-win-x64-$tag.zip" -Algorithm SHA256 | Format-List
 
       - name: 上传制品

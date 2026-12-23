@@ -97,7 +97,7 @@ pip install -e ".[dev]"   # 带测试依赖
 
 ```powershell
 .\build.ps1
-# 产物：dist\devclean\devclean.exe
+# 产物：dist\devclean.exe
 ```
 
 PyInstaller 不能跨平台交叉编译，必须在 Windows 上构建。
