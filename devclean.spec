@@ -9,7 +9,9 @@
 
 from pathlib import Path
 
-ROOT = Path(SPECPATH).parent
+# SPECPATH 就是 spec 文件所在目录，也就是仓库根
+# （之前写成 .parent 会多退一层，找不到 devclean/__main__.py）
+ROOT = Path(SPECPATH)
 
 block_cipher = None
 
