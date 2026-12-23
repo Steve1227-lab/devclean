@@ -53,6 +53,26 @@ devclean scan
 irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
 ```
 
+> **Windows PowerShell 5.1 先看这里**
+>
+> 5.1 的 .NET 默认不启用 TLS 1.2，而 GitHub 只接受 TLS 1.2+，
+> 所以 `irm` 自己就会失败，报「基础连接已经关闭: 接收时发生错误」。
+> 这跟安装器无关，是 PS 5.1 的老毛病——`irm` 是在脚本下载之前执行的，
+> 脚本里再怎么设置也救不了它。
+>
+> 在当前窗口启用一次（推荐）：
+> ```powershell
+> [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+> irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
+> ```
+>
+> 想永久修好（管理员 PowerShell 执行一次，以后 `irm | iex` 直接可用）：
+> ```powershell
+> New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full\Release" -Name SystemDefaultTlsVersions -Value 0x20000 -PropertyType DWord -Force
+> ```
+>
+> 用 PowerShell 7 (pwsh) 则不需要任何额外操作。
+
 脚本会：
 
 1. 问 GitHub 要最新版本，跟本地已装的版本比一比：
