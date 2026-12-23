@@ -15,7 +15,12 @@ from __future__ import annotations
 import typer
 
 from devclean import __version__
-from devclean.cli.theme import console
+from devclean.cli.utf8 import force_utf8_console
+
+# 必须在创建 rich Console 之前把控制台切到 UTF-8
+force_utf8_console()
+
+from devclean.cli.theme import console  # noqa: E402
 
 app = typer.Typer(
     name="devclean",
