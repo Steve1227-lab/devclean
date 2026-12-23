@@ -170,9 +170,12 @@ class DashboardApp:
             lines.append(bar)
 
         for entry in self.state.done[-10:]:
+            # entry 自带 ✓ / ✗ 前缀，这里不要再加一次
+            failed = entry.startswith("✗")
+            body = entry[2:] if entry[:1] in ("✓", "✗") else entry
             row = Text()
-            row.append("  ✓ " if "✗" not in entry else "  ✗ ", style="success")
-            row.append(entry, style="muted")
+            row.append("  ✗ " if failed else "  ✓ ", style="error" if failed else "success")
+            row.append(body, style="muted")
             lines.append(row)
         lines.append(Text("  ESC 可中止剩余清理", style="dim"))
         return lines
@@ -490,8 +493,8 @@ class DashboardApp:
             if flag
         )
         self.state.footer = (
-            "空格勾选 · a 全选 · i 反选 · e 展开 · f 只看已选 · "
-            "↑↓ 移动 · 回车确认　已选 %d 项 · %s"
+            "空格勾选 · a 全选 · i 反选 · e 展开 · f 已选 · "
+            "↑↓ 移动 · 回车确认 │ 已选 %d 项 · %s"
             % (count, human_size(total))
         )
 

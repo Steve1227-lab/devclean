@@ -122,8 +122,30 @@ def build_scan_state():
     return state
 
 
-def render_scan_png(out, width=118, height=32, scale=2):
-    """渲染扫描阶段画面。"""
+def build_clean_state():
+    """清理阶段：进度条 + 当前正在删的条目（v0.7.0 的重点）。"""
+    from devclean.cli.app import DashboardApp
+
+    state = DashboardState(
+        title="DevClean",
+        phase="清理中",
+        current="清理 37/120 · 正在删除 node_modules",
+        progress=(37, 120),
+        counters={"可释放": "8.4 GB", "已释放": "3.1 GB"},
+        done=[
+            "✓ 用户临时文件",
+            "✓ Windows 更新缓存",
+            "✓ 崩溃转储",
+            "✓ node_modules（1240 个文件）",
+        ],
+    )
+    app = DashboardApp(state)
+    state.right_lines = app._clean_lines()
+    return state
+
+
+def _draw_state_png(state, art, out, width=118, height=32, scale=2):
+    """按给定状态渲染成 PNG。"""
     import unicodedata
 
     from PIL import Image, ImageDraw, ImageFont
@@ -149,7 +171,7 @@ def render_scan_png(out, width=118, height=32, scale=2):
     cell_h = int(round(size * 1.42))
 
     rows = parse_ansi(
-        render_dashboard(build_scan_state(), Mascot.working(), width=width, height=height)
+        render_dashboard(state, art, width=width, height=height)
     )
     cols = max((len(r) for r in rows), default=width)
 
@@ -168,6 +190,20 @@ def render_scan_png(out, width=118, height=32, scale=2):
                 )
             x += 2 if wide else 1
     img.save(out)
+
+
+def render_scan_png(out, width=118, height=32, scale=2):
+    """渲染扫描阶段画面。"""
+    _draw_state_png(
+        build_scan_state(), Mascot.working(), out, width, height, scale
+    )
+
+
+def render_clean_png(out, width=118, height=32, scale=2):
+    """渲染清理阶段画面。"""
+    _draw_state_png(
+        build_clean_state(), Mascot.working(), out, width, height, scale
+    )
 
 
 def render_png(out, width=118, height=32, scale=2):
@@ -230,6 +266,11 @@ if __name__ == "__main__":
         idx = args.index("--scan-png")
         out = args[idx + 1] if len(args) > idx + 1 else "dashboard_scan.png"
         render_scan_png(out)
+        print("PNG 已导出：" + out)
+    elif "--clean-png" in args:
+        idx = args.index("--clean-png")
+        out = args[idx + 1] if len(args) > idx + 1 else "dashboard_clean.png"
+        render_clean_png(out)
         print("PNG 已导出：" + out)
     else:
         from devclean.cli.theme import console
