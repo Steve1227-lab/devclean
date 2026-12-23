@@ -88,6 +88,9 @@ def undo_last(cleaner: Cleaner) -> UndoResult:
             result.messages.append("恢复失败：" + str(original) + "（" + str(exc) + "）")
 
     if result.restored:
+        # 回收站内容被搬走了，占用统计要重新算，
+        # 否则后面 quota 判断会一直按旧数字算，偏保守。
+        cleaner._trash_used = None
         cleaner._write_audit(
             AuditEntry(
                 timestamp=0.0,
