@@ -73,10 +73,17 @@ class DashboardState:
     right_title: str = ""
     # 状态版本号：内容变化时 +1，渲染器据此决定是否重算
     version: int = 0
+    # 行结构版本号：条目/勾选/展开/过滤变化时 +1。
+    # 光标移动不影响行结构，所以单独一个版本号，避免每移动一次都重建 plan。
+    plan_version: int = 0
 
     def touch(self) -> None:
         """标记状态已变化。"""
         self.version += 1
+
+    def bump_plan(self) -> None:
+        """标记行结构已变化（需要重建 plan）。"""
+        self.plan_version += 1
 
     @property
     def selected_count(self) -> int:
@@ -170,42 +177,91 @@ def _pad_cn(text: str, width: int) -> str:
     return text + " " * (width - visible)
 
 
-def _build_rows(
-    state: DashboardState, path_limit: int = 80
-) -> tuple[list[Text], dict[int, int]]:
-    """构建右侧内容行。返回 (行列表, 条目索引 -> 行号)。"""
-    rows: list[Text] = []
-    row_of_item: dict[int, int] = {}
+# --- 行结构层（v0.7.0） ---------------------------------------------------
+#
+# 以前每帧都要给几千个条目各造两个 rich.Text：_render 里 compute_rows 一次，
+# _item_rows 里又来一次，10fps 下界面直接变成幻灯片，光标和滚动看着像失灵。
+#
+# 现在把「有哪些行」和「每行写什么」拆开：
+#   build_plan()  只算行结构（轻量元组），按 plan_version 缓存；
+#   render_plan() 只渲染可视窗口内的几十行。
+#
+# plan 里每行的类型：
+#   ("header", category, count, total_size)
+#   ("item", index)
+#   ("detail", index)
+#   ("more", category, remaining)
 
-    by_category: dict[Category, list[tuple[int, ScanItem]]] = {}
+
+def build_plan(state: DashboardState) -> tuple[list[tuple], dict[int, int]]:
+    """只算「有哪些行」，不构造任何文本。返回 (plan, 条目下标 -> 行号)。"""
+    by_category: dict[Category, list[int]] = {}
     for index, item in enumerate(state.items):
         if state.filter_checked:
-            checked = state.checked[index] if index < len(state.checked) else False
+            checked = (
+                state.checked[index] if index < len(state.checked) else False
+            )
             if not checked:
                 continue
-        by_category.setdefault(item.category, []).append((index, item))
+        by_category.setdefault(item.category, []).append(index)
 
+    plan: list[tuple] = []
+    row_of_item: dict[int, int] = {}
     for category in CATEGORY_ORDER:
-        group = by_category.get(category)
-        if not group:
+        indexes = by_category.get(category)
+        if not indexes:
             continue
-        total = sum(item.size_bytes or 0 for _, item in group)
-        header = Text()
-        header.append(GROUP + " " + CATEGORY_TITLES[category], style="group.title")
-        header.append("  " + str(len(group)) + " 项", style="group.meta")
-        if total:
-            header.append(" · " + human_size(total), style="group.meta")
-        rows.append(header)
-
-        # 分组默认只显示前 N 条，避免几千条把列表淹没
+        total = sum(state.items[i].size_bytes or 0 for i in indexes)
+        plan.append(("header", category, len(indexes), total))
         expanded = category.value in state.expanded
-        visible = group if expanded else group[: state.group_limit]
+        visible = indexes if expanded else indexes[: state.group_limit]
+        for index in visible:
+            row_of_item[index] = len(plan)
+            plan.append(("item", index))
+            plan.append(("detail", index))
+        if not expanded and len(indexes) > state.group_limit:
+            plan.append(("more", category, len(indexes) - state.group_limit))
+    return plan, row_of_item
 
-        for index, item in visible:
-            row_of_item[index] = len(rows)
-            checked = state.checked[index] if index < len(state.checked) else False
+
+def available_rows(height: int) -> int:
+    """右栏能显示多少行内容。
+
+    扣掉：面板上下边框 2、标题 1、底部 footer 1、上下「还有 N 行」提示 2。
+    """
+    return max(4, height - 6)
+
+
+def render_plan(
+    state: DashboardState,
+    plan: list[tuple],
+    start: int,
+    end: int,
+    path_limit: int = 80,
+) -> list[Text]:
+    """只渲染 plan[start:end] 这些行。"""
+    rows: list[Text] = []
+    for entry in plan[start:end]:
+        kind = entry[0]
+
+        if kind == "header":
+            _, category, count, total = entry
+            header = Text()
+            header.append(
+                GROUP + " " + CATEGORY_TITLES[category], style="group.title"
+            )
+            header.append("  " + str(count) + " 项", style="group.meta")
+            if total:
+                header.append(" · " + human_size(total), style="group.meta")
+            rows.append(header)
+
+        elif kind == "item":
+            index = entry[1]
+            item = state.items[index]
+            checked = (
+                state.checked[index] if index < len(state.checked) else False
+            )
             marker = "›" if index == state.cursor else " "
-
             line = Text()
             line.append(marker + " ", style="prompt")
             line.append(
@@ -213,13 +269,21 @@ def _build_rows(
                 style="item.checked" if checked else "item.unchecked",
             )
             line.append(item.label, style="item.label")
+            rows.append(line)
 
+        elif kind == "detail":
+            index = entry[1]
+            item = state.items[index]
             detail = Text()
             detail.append(
                 "  " + mid_short_path(item.path, path_limit), style="item.path"
             )
-            detail.append("\n")
-            size = human_size(item.size_bytes) if item.size_bytes is not None else "-"
+            detail.append(chr(10))
+            size = (
+                human_size(item.size_bytes)
+                if item.size_bytes is not None
+                else "-"
+            )
             detail.append("  ", style="muted")
             detail.append(size.rjust(10), style=size_style(item.size_bytes or 0))
             detail.append("  ")
@@ -241,20 +305,17 @@ def _build_rows(
                     detail.append(" 危险", style="risk.danger")
                 elif item.risk == Risk.WARN:
                     detail.append(" 需注意", style="risk.warn")
-
-            rows.append(line)
             rows.append(detail)
 
-        if not expanded and len(group) > state.group_limit:
+        else:  # ("more", category, remaining)
             more = Text()
             more.append(
-                "  … 本组还有 %d 项，按 e 展开 / 收起"
-                % (len(group) - state.group_limit),
+                "  … 本组还有 %d 项，按 e 展开 / 收起" % entry[2],
                 style="dim",
             )
             rows.append(more)
 
-    return rows, row_of_item
+    return rows
 
 
 def visible_item_indices(state: DashboardState) -> list[int]:
@@ -287,38 +348,47 @@ def visible_item_indices(state: DashboardState) -> list[int]:
 def compute_rows(
     state: DashboardState, height: int, path_limit: int = 80
 ) -> tuple[list[Text], dict[int, int], int]:
-    """构建右侧行，返回 (行列表, 条目 -> 行号, 可显示行数)。"""
-    rows, row_of_item = _build_rows(state, path_limit)
-    available = max(4, height - 4)
-    return rows, row_of_item, available
+    """兼容入口：返回 (全部行, 条目 -> 行号, 可显示行数)。
+
+    新代码请用 build_plan + render_plan，避免全量构造。
+    """
+    plan, row_of_item = build_plan(state)
+    rows = render_plan(state, plan, 0, len(plan), path_limit)
+    return rows, row_of_item, available_rows(height)
 
 
 def _item_rows(
     state: DashboardState, height: int, path_limit: int = 80
 ) -> list[Text]:
-    """右侧主内容：分组树 + 勾选框。"""
+    """右侧主内容：分组树 + 勾选框（只渲染可视窗口）。"""
     if not state.items:
         return [Text("（没有内容）", style="muted")]
 
-    rows, row_of_item, available = compute_rows(state, height, path_limit)
+    plan, row_of_item = build_plan(state)
+    total = len(plan)
+    available = available_rows(height)
+    max_scroll = max(0, total - available)
+    start = max(0, min(state.scroll, max_scroll))
 
-    cursor_row = row_of_item.get(state.cursor, 0)
+    # 光标不在视野内时兜底跟随（正常由 app 维护 scroll）
+    cursor_row = row_of_item.get(state.cursor)
+    if cursor_row is not None:
+        if cursor_row < start:
+            start = cursor_row
+        elif cursor_row >= start + available:
+            start = cursor_row - available + 1
+    start = max(0, min(start, max_scroll))
 
-    start = max(0, min(state.scroll, len(rows) - available))
-    start = min(start, max(0, len(rows) - available))
-    # 光标行必须可见
-    if cursor_row < start:
-        start = cursor_row
-    elif cursor_row >= start + available:
-        start = cursor_row - available + 1
-
-    window = rows[start : start + available]
+    window = render_plan(state, plan, start, start + available, path_limit)
     if start > 0:
-        window = [Text("  ↑ 上方还有 " + str(start) + " 行", style="dim")] + window
-    if start + available < len(rows):
-        window = window + [
-            Text("  ↓ 下方还有 " + str(len(rows) - start - available) + " 行", style="dim")
-        ]
+        window.insert(0, Text("  ↑ 上方还有 " + str(start) + " 行", style="dim"))
+    if start + available < total:
+        window.append(
+            Text(
+                "  ↓ 下方还有 " + str(total - start - available) + " 行",
+                style="dim",
+            )
+        )
     return window
 
 

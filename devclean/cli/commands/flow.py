@@ -102,43 +102,88 @@ def run(
             state.counters["未扫描"] = "无效引用（加 --broken 开启）"
         return items
 
-    def do_clean(selected: list[ScanItem]):
+    def do_clean(
+        selected: list[ScanItem],
+        progress=None,
+        abort=None,
+    ):
+        """执行清理。
+
+        progress(done, total, label, freed) 每处理一项回调一次，
+        让界面能显示「清理 37/120」和当前在删什么；
+        不回调的话界面会一直停在「准备中…」，几千项要删好几分钟，
+        用户只会觉得卡死了。
+
+        abort 是一个带 is_set() 的事件，按 ESC 置位后剩余项跳过。
+        """
         cleaned = 0
         freed = 0
         failed = 0
         failures: list[str] = []
-        for item in selected:
-            # 聚合条目（同一目录的一堆小文件）：逐个删
-            files = item.meta.get("files")
-            if files:
-                for file_path in files:
-                    ok, message = cleaner.delete(file_path, size_bytes=0)
+        total = len(selected)
+
+        for index, item in enumerate(selected):
+            if abort is not None and abort.is_set():
+                failures.append("已中止：剩余 %d 项未处理" % (total - index))
+                break
+
+            label = item.label
+            if progress is not None:
+                # 删除前先报一次：大目录可能要几十秒，
+                # 否则用户只看到进度条不动。
+                progress(index + 1, total, "正在删除 " + label, freed)
+
+            try:
+                # 聚合条目（同一目录的一堆小文件）：逐个删
+                files = item.meta.get("files")
+                if files:
+                    ok_files = 0
+                    last_message = ""
+                    for file_path in files:
+                        ok, message = cleaner.delete(file_path, size_bytes=0)
+                        if ok:
+                            ok_files += 1
+                        else:
+                            last_message = message
+                    cleaned += ok_files
+                    failed += len(files) - ok_files
+                    if ok_files:
+                        display = "✓ " + label + "（%d 个文件）" % ok_files
+                    else:
+                        failures.append(label + "：" + last_message)
+                        display = "✗ " + label + "：" + last_message
+                elif item.meta.get("is_command"):
+                    command = item.meta.get("command", "")
+                    ok, message = cleaner.run_system_command(command)
                     if ok:
                         cleaned += 1
+                        display = "✓ " + label
                     else:
                         failed += 1
-                        failures.append(item.label + "：" + message)
-                continue
-            if item.meta.get("is_command"):
-                command = item.meta.get("command", "")
-                ok, message = cleaner.run_system_command(command)
-                if ok:
-                    cleaned += 1
+                        failures.append(label + "：" + message)
+                        display = "✗ " + label + "：" + message
                 else:
-                    failed += 1
-                    failures.append(item.label + "：" + message)
-                continue
-            ok, message = cleaner.delete(
-                item.path,
-                size_bytes=item.size_bytes or 0,
-                is_broken_ref=item.category.value == "broken_refs",
-            )
-            if ok:
-                cleaned += 1
-                freed += item.size_bytes or 0
-            else:
+                    ok, message = cleaner.delete(
+                        item.path,
+                        size_bytes=item.size_bytes or 0,
+                        is_broken_ref=item.category.value == "broken_refs",
+                    )
+                    if ok:
+                        cleaned += 1
+                        freed += item.size_bytes or 0
+                        display = "✓ " + label
+                    else:
+                        failed += 1
+                        failures.append(label + "：" + message)
+                        display = "✗ " + label + "：" + message
+            except Exception as exc:
                 failed += 1
-                failures.append(item.label + "：" + message)
+                failures.append(label + "：" + str(exc))
+                display = "✗ " + label + "：" + str(exc)
+
+            if progress is not None:
+                progress(index + 1, total, display, freed)
+
         return cleaned, freed, failed, failures
 
     if not sys.stdin.isatty():

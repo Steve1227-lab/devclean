@@ -150,6 +150,10 @@ class Cleaner:
         self.use_system_recycle_bin = use_system_recycle_bin
         self.base_dir = base_dir or app_dir()
         self.session_id = uuid.uuid4().hex[:12]
+        # 受管回收站当前占用（惰性计算一次，之后增量维护）。
+        # 以前每删一项都要 rglob 整个回收站，几千项就是 O(n^2) 次 stat，
+        # 清理时磁盘看着完全没动静。
+        self._trash_used: int | None = None
 
     # --- 目录 -------------------------------------------------------------
 
@@ -165,8 +169,13 @@ class Cleaner:
     def audit_path(self) -> Path:
         return self.base_dir / AUDIT_FILENAME
 
-    def trash_usage(self) -> int:
+    def trash_usage(self, *, refresh: bool = False) -> int:
         """受管回收站当前占用。"""
+        if self._trash_used is None or refresh:
+            self._trash_used = self._measure_trash()
+        return self._trash_used
+
+    def _measure_trash(self) -> int:
         total = 0
         if not self.trash_root.is_dir():
             return 0
@@ -233,7 +242,7 @@ class Cleaner:
                 self._send_to_system_recycle_bin(target)
                 mode = "system_recycle_bin"
             else:
-                trash_path = self._move_to_managed_trash(target)
+                trash_path = self._move_to_managed_trash(target, size_hint=size_bytes)
                 mode = "managed_trash"
         except TrashQuotaExceeded as exc:
             return False, "受管回收站容量不足（%.1f/%.1f GB）" % (
@@ -269,26 +278,34 @@ class Cleaner:
             raise OSError("未安装 send2trash，无法使用系统回收站") from exc
         send2trash(str(target))
 
-    def _move_to_managed_trash(self, target: Path) -> str:
-        """移入受管回收站，返回回收站内路径。"""
+    def _move_to_managed_trash(
+        self, target: Path, *, size_hint: int = 0
+    ) -> str:
+        """移入受管回收站，返回回收站内路径。
+
+        size_hint 是调用方已经知道的体积（扫描时算过）。
+        以前这里每次都要重新遍历目标目录统计体积，
+        node_modules 这种几万文件的目录会被反复扫，
+        几千项下来能把清理拖成几小时。这里直接复用已知值。
+        """
         used = self.trash_usage()
-        size = 0
-        try:
-            if target.is_dir() and not target.is_symlink():
-                size = _tree_size(target)
-            else:
-                size = target.stat().st_size
-        except OSError:
-            size = 0
+        size = size_hint if size_hint > 0 else _size_of(target)
 
         if used + size > self.trash_quota:
             raise TrashQuotaExceeded(used, self.trash_quota)
 
+        # 按盘符分目录：回收站和目标同盘时 move 就是改名（瞬间完成），
+        # 跨盘才需要真复制。混在一起的话，D 盘的东西要整个拷到 C 盘。
+        drive = _drive_key(target)
         self.session_trash.mkdir(parents=True, exist_ok=True)
-        destination = self.session_trash / uuid.uuid4().hex[:8] / target.name
+        destination = (
+            self.session_trash / drive / uuid.uuid4().hex[:8] / target.name
+        )
         destination.parent.mkdir(parents=True, exist_ok=True)
         # 长路径前缀：Windows 上路径超过 260 字符时 move 会失败
         shutil.move(long_path(target), long_path(destination))
+        if self._trash_used is not None:
+            self._trash_used += size
         return str(destination)
 
     # --- 系统命令 ---------------------------------------------------------
@@ -304,6 +321,9 @@ class Cleaner:
                 capture_output=True,
                 text=True,
                 timeout=1800,
+                # 不接 stdin：某些系统命令会等一个确认输入，
+                # 而我们的 stdin 被界面占着，等下去就是永久卡死。
+                stdin=subprocess.DEVNULL,
             )
         except FileNotFoundError:
             return False, "命令不存在：" + spec["argv"][0]
@@ -325,6 +345,24 @@ class Cleaner:
             )
         )
         return ok, message
+
+
+def _drive_key(path: Path) -> str:
+    """取路径所在盘符，C:\foo -> C"""
+    text = str(path)
+    if len(text) >= 2 and text[1] == ":":
+        return text[0].upper()
+    return "OTHER"
+
+
+def _size_of(path: Path) -> int:
+    """目标体积（字节）。文件直接 stat，目录才遍历。"""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            return _tree_size(path)
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _tree_size(path: Path) -> int:

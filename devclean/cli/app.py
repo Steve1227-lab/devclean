@@ -21,7 +21,8 @@ from typing import Callable
 
 from devclean.cli.dashboard import (
     DashboardState,
-    compute_rows,
+    available_rows,
+    build_plan,
     render_dashboard,
     visible_item_indices,
 )
@@ -69,7 +70,7 @@ class DashboardApp:
         state: DashboardState,
         *,
         scan: Callable[[Callable[[str, str], None]], list[ScanItem]] | None = None,
-        clean: Callable[[list[ScanItem]], tuple[int, int, int, list[str]]] | None = None,
+        clean: Callable[..., tuple[int, int, int, list[str]]] | None = None,
     ) -> None:
         self.state = state
         self._scan = scan
@@ -86,9 +87,14 @@ class DashboardApp:
         self._cached_key: tuple[int, str] | None = None
         self._cached_text = ""
         # 滚动用的行信息（每次渲染刷新）
-        self._rows_len = 0
+        self._total_rows = 0
         self._available = 1
         self._row_of_item: dict[int, int] = {}
+        # 行结构（plan）缓存：只算结构，不构造文本
+        self._plan: list[tuple] = []
+        self._plan_key: tuple[int, int] | None = None
+        # 清理阶段的中止开关
+        self._abort = threading.Event()
 
     # --- 状态 -------------------------------------------------------------
 
@@ -96,6 +102,8 @@ class DashboardApp:
         with self._lock:
             for key, value in kwargs.items():
                 setattr(self.state, key, value)
+            if "items" in kwargs or "checked" in kwargs:
+                self.state.bump_plan()
             self.state.touch()
 
     def _set_mode(self, mode: str) -> None:
@@ -148,11 +156,25 @@ class DashboardApp:
         head.append(self.state.current or "", style="stat")
         lines.append(head)
 
+        if self.state.progress:
+            done, total = self.state.progress
+            percent = int(done * 100 / total) if total else 0
+            bar_width = 24
+            filled = int(bar_width * percent / 100)
+            bar = Text()
+            bar.append("  [", style="muted")
+            bar.append("█" * filled, style="primary")
+            bar.append("░" * (bar_width - filled), style="muted")
+            bar.append("] ", style="muted")
+            bar.append("%d/%d (%d%%)" % (done, total, percent), style="stat")
+            lines.append(bar)
+
         for entry in self.state.done[-10:]:
             row = Text()
-            row.append("  ✓ " if "失败" not in entry else "  ✗ ", style="success")
+            row.append("  ✓ " if "✗" not in entry else "  ✗ ", style="success")
             row.append(entry, style="muted")
             lines.append(row)
+        lines.append(Text("  ESC 可中止剩余清理", style="dim"))
         return lines
 
     def _confirm_lines(self) -> list:
@@ -222,11 +244,9 @@ class DashboardApp:
             version = self.state.version
             mode = self._mode
             path_limit = max(24, int(width * 0.7) - 8)
-            rows, row_of, available = compute_rows(
-                self.state, height, path_limit
-            )
-            self._rows_len = len(rows)
-            self._available = available
+            plan, row_of = self._get_plan(path_limit)
+            self._total_rows = len(plan)
+            self._available = available_rows(height)
             self._row_of_item = row_of
 
         if mode == "scan":
@@ -290,13 +310,39 @@ class DashboardApp:
         self._worker = threading.Thread(target=worker, daemon=True)
         self._worker.start()
 
+    def _clean_progress(
+        self, done: int, total: int, label: str, freed: int
+    ) -> None:
+        """清理进度回报：让用户看见「正在动」。
+
+        之前清理阶段完全不回报进度，界面上的「准备中…」会一直挂着，
+        几千项要删好几分钟，看起来就像卡死了。
+        """
+        with self._lock:
+            self.state.progress = (done, total)
+            self.state.current = "清理 %d/%d · %s" % (done, total, label)
+            if label.startswith("✓") or label.startswith("✗"):
+                self.state.done.append(label)
+            if len(self.state.done) > 200:
+                del self.state.done[:-200]
+            self.state.touch()
+
     def _start_clean(self) -> None:
         def worker() -> None:
-            cleaned, freed, failed, failures = self._clean(self.selected)
+            try:
+                cleaned, freed, failed, failures = self._clean(
+                    self.selected, self._clean_progress, self._abort
+                )
+            except Exception as exc:  # pragma: no cover
+                cleaned, freed, failed = 0, 0, 1
+                failures = ["清理出错：" + str(exc)]
+                self._set(current="清理出错：" + str(exc))
             self.result["summary"] = (cleaned, freed, failed)
             self.result["failures"] = failures
             self._set_mode("done")
+            self.animator.set_working(False)
 
+        self._abort.clear()
         self._worker = threading.Thread(target=worker, daemon=True)
         self._worker.start()
 
@@ -310,34 +356,71 @@ class DashboardApp:
         """
         return visible_item_indices(self.state)
 
-    def _scroll_by(self, lines: int) -> None:
-        """滚动视图，并保证光标仍在视野内。"""
-        with self._lock:
-            max_scroll = max(0, self._rows_len - self._available)
-            new_scroll = max(0, min(max_scroll, self.state.scroll + lines))
-            if new_scroll == self.state.scroll:
-                return
-            self.state.scroll = new_scroll
+    def _get_plan(self, path_limit: int) -> tuple[list[tuple], dict[int, int]]:
+        """取行结构缓存。
 
-            visible = self._visible_indices()
-            if visible:
-                in_view = [
-                    index
-                    for index in visible
-                    if index in self._row_of_item
-                    and new_scroll
-                    <= self._row_of_item[index]
-                    < new_scroll + self._available
-                ]
-                if in_view:
-                    self.state.cursor = in_view[0] if lines > 0 else in_view[-1]
-                else:
-                    self.state.cursor = (
-                        visible[-1] if lines > 0 else visible[0]
-                    )
+        结构只跟条目、勾选、展开、过滤有关，跟光标和滚动无关，
+        所以用 plan_version 做键，光标移动不会导致重建。
+        """
+        key = (self.state.plan_version, path_limit)
+        if self._plan_key == key:
+            return self._plan, self._row_of_item
+        plan, row_of = build_plan(self.state)
+        self._plan_key = key
+        self._plan = plan
+        self._row_of_item = row_of
+        return plan, row_of
+
+    def _max_scroll(self) -> int:
+        return max(0, self._total_rows - self._available)
+
+    def _keep_cursor_visible(self) -> None:
+        """让光标所在行留在视野内。"""
+        row = self._row_of_item.get(self.state.cursor)
+        if row is None:
+            return
+        start = self.state.scroll
+        if row < start:
+            start = row
+        elif row >= start + self._available:
+            start = row - self._available + 1
+        self.state.scroll = max(0, min(start, self._max_scroll()))
+
+    def _pull_cursor_into_view(self, direction: int) -> None:
+        """光标被滚出视野时，挪到滚动方向的前沿条目上。
+
+        方向为正（往下滚）就落在视口底部那条，为负落在顶部那条。
+        这样滚轮往下滚时，光标跟着往下走，视图不会被弹回去。
+        """
+        start = self.state.scroll
+        end = start + self._available
+        row = self._row_of_item.get(self.state.cursor)
+        if row is not None and start <= row < end:
+            return
+        candidates = [
+            entry[1]
+            for index, entry in enumerate(self._plan)
+            if start <= index < end and entry[0] == "item"
+        ]
+        if not candidates:
+            return
+        self.state.cursor = candidates[-1] if direction > 0 else candidates[0]
+
+    def _scroll_view(self, lines: int) -> None:
+        """滚动视图（滚轮 /翻页）。光标会被拉进视野。"""
+        with self._lock:
+            new_scroll = max(
+                0, min(self._max_scroll(), self.state.scroll + lines)
+            )
+            moved = new_scroll != self.state.scroll
+            self.state.scroll = new_scroll
+            if moved:
+                self._pull_cursor_into_view(lines)
             self.state.touch()
+            self._update_footer()
 
     def _move(self, delta: int) -> None:
+        """上下键：按条目移动光标。"""
         with self._lock:
             visible = self._visible_indices()
             if not visible:
@@ -346,15 +429,15 @@ class DashboardApp:
                 pos = visible.index(self.state.cursor)
             except ValueError:
                 pos = 0 if delta > 0 else len(visible) - 1
-            pos = max(0, min(len(visible) - 1, pos + delta))
-            self.state.cursor = visible[pos]
+            new_pos = pos + delta
+            if new_pos < 0 or new_pos >= len(visible):
+                # 已经到头/到尾还继续按，就改为滚动视图
+                self._scroll_view(delta * 3)
+                return
+            self.state.cursor = visible[new_pos]
+            self._keep_cursor_visible()
             self.state.touch()
             self._update_footer()
-            # 已经到头/到尾还继续按，就改为滚动视图
-            if delta > 0 and pos == len(visible) - 1:
-                self._scroll_by(1)
-            elif delta < 0 and pos == 0:
-                self._scroll_by(-1)
 
     def _move_to(self, position: str) -> None:
         with self._lock:
@@ -362,6 +445,7 @@ class DashboardApp:
             if not visible:
                 return
             self.state.cursor = visible[0] if position == "home" else visible[-1]
+            self._keep_cursor_visible()
             self.state.touch()
             self._update_footer()
 
@@ -377,6 +461,7 @@ class DashboardApp:
                 self.state.expanded.discard(category)
             else:
                 self.state.expanded.add(category)
+            self.state.bump_plan()
             self.state.touch()
             self._ensure_cursor_visible()
 
@@ -384,6 +469,7 @@ class DashboardApp:
         """在「全部」与「只看已勾选」之间切换。"""
         with self._lock:
             self.state.filter_checked = not self.state.filter_checked
+            self.state.bump_plan()
             self.state.touch()
             self._ensure_cursor_visible()
 
@@ -415,6 +501,7 @@ class DashboardApp:
                 return
             index = self.state.cursor
             self.state.checked[index] = not self.state.checked[index]
+            self.state.bump_plan()
             self.state.touch()
             self._update_footer()
 
@@ -422,6 +509,7 @@ class DashboardApp:
         with self._lock:
             for i in range(len(self.state.checked)):
                 self.state.checked[i] = True
+            self.state.bump_plan()
             self.state.touch()
             self._update_footer()
 
@@ -429,6 +517,7 @@ class DashboardApp:
         with self._lock:
             for i in range(len(self.state.checked)):
                 self.state.checked[i] = not self.state.checked[i]
+            self.state.bump_plan()
             self.state.touch()
             self._update_footer()
 
@@ -455,8 +544,15 @@ class DashboardApp:
         self._start_clean()
 
     def _cancel(self) -> None:
+        # 清理途中按 ESC：中止剩余项，已经处理过的保留（可 devclean undo）。
+        # 其它阶段：直接退出。
+        if self._mode == "clean":
+            self._abort.set()
+            self._set(current="已请求中止，正在停止…")
+            return
         self.result["action"] = "cancel"
-        self._app.exit()
+        if self._app is not None:
+            self._app.exit()
 
     # --- 运行 -------------------------------------------------------------
 
@@ -482,12 +578,12 @@ class DashboardApp:
         @bindings.add("pageup")
         def _pageup(event) -> None:
             if self._mode == "select":
-                self._move(-10)
+                self._scroll_view(-max(1, self._available - 1))
 
         @bindings.add("pagedown")
         def _pagedown(event) -> None:
             if self._mode == "select":
-                self._move(10)
+                self._scroll_view(max(1, self._available - 1))
 
         @bindings.add("home")
         def _home(event) -> None:
@@ -512,12 +608,12 @@ class DashboardApp:
         @bindings.add("<scroll-up>")
         def _wheel_up(event) -> None:
             if self._mode == "select":
-                self._move(-3)
+                self._scroll_view(-3)
 
         @bindings.add("<scroll-down>")
         def _wheel_down(event) -> None:
             if self._mode == "select":
-                self._move(3)
+                self._scroll_view(3)
 
         @bindings.add("space")
         def _space(event) -> None:
@@ -556,6 +652,11 @@ class DashboardApp:
         @bindings.add("c-c")
         @bindings.add("escape")
         def _cancel(event) -> None:
+            if self._mode == "clean":
+                # 清理途中 ESC：中止剩余项，已经删掉的保留（可 undo）
+                self._abort.set()
+                self._set(current="已请求中止，正在停止…")
+                return
             self._cancel()
 
         control = FormattedTextControl(lambda: ANSI(self._render()))
