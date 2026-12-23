@@ -91,18 +91,10 @@ function Get-InstalledVersion {
     return $null
 }
 
-function Get-GitHubRelease {
-    $api = "$Repo/releases/latest"
-    return Invoke-RestMethod -Uri $api -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
-}
-
-function Get-RemoteFile($url, $outPath) {
-    Invoke-WebRequest -Uri $url -OutFile $outPath -UseBasicParsing -TimeoutSec 300
-}
-
-function Get-LatestTagByRedirect {
-    # Fallback when the GitHub API is unreachable: /releases/latest
-    # redirects to /releases/tag/<tag>, and that tag carries the version.
+function Get-LatestTag {
+    # Primary path: follow the /releases/latest redirect on github.com.
+    # This does not touch api.github.com at all, which is often the part
+    # that is blocked, rate limited or unreachable on some networks.
     try {
         $request = [System.Net.HttpWebRequest]::Create("$Repo/releases/latest")
         $request.AllowAutoRedirect = $true
@@ -110,10 +102,21 @@ function Get-LatestTagByRedirect {
         $request.UserAgent = "devclean-installer"
         $response = $request.GetResponse()
         $url = $response.ResponseUri.AbsoluteUri
+        $status = [int]$response.StatusCode
         $response.Close()
         if ($url -match '/releases/tag/([^/?#]+)') { return $Matches[1] }
+        Write-Warn "Unexpected redirect target (HTTP $status): $url"
     } catch {
-        Write-Warn "Redirect lookup failed: $($_.Exception.Message)"
+        Write-Warn "Release redirect failed: $($_.Exception.Message)"
+    }
+
+    # Secondary path: the GitHub API.
+    try {
+        $release = Invoke-RestMethod -Uri "$Repo/releases/latest" -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
+        if ($release -and $release.tag_name) { return [string]$release.tag_name }
+        Write-Warn "The GitHub API returned no release data."
+    } catch {
+        Write-Warn "GitHub API failed: $($_.Exception.Message)"
     }
     return $null
 }
@@ -141,7 +144,7 @@ function Add-ToPath {
     }
 }
 
-function Install-FromRelease($asset, $release) {
+function Install-FromRelease($asset, $sumAsset) {
     # Main path: single file exe from our own GitHub release.
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("devclean-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
@@ -153,7 +156,6 @@ function Install-FromRelease($asset, $release) {
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 300
 
         # --- checksum ----------------------------------------------------
-        $sumAsset = $release.assets | Where-Object { $_.name -eq ($asset.name + ".sha256") } | Select-Object -First 1
         if ($sumAsset) {
             $sumPath = Join-Path $tmp "devclean.zip.sha256"
             Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing -TimeoutSec 60
@@ -248,34 +250,13 @@ function Install-ViaPyPI {
 
 Write-Step "Looking up the latest release"
 
-# The GitHub API gives us the release metadata. If it is unreachable we
-# still want to install: /releases/latest redirects to /releases/tag/<tag>
-# and the download URLs can be built from that tag.
+# Get the latest tag, then build the download URLs from it.
+# api.github.com is not required, see Get-LatestTag.
 $tag = $null
 $asset = $null
 $sumAsset = $null
 
-try {
-    $release = Invoke-RestMethod -Uri "$Repo/releases/latest" -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
-    $tag = [string]$release.tag_name
-    $asset = $release.assets | Where-Object { $_.name -match '^devclean.*[.]zip$' } | Select-Object -First 1
-    if ($asset) {
-        $sumAsset = $release.assets | Where-Object { $_.name -eq ($asset.name + ".sha256") } | Select-Object -First 1
-    }
-} catch {
-    Write-Warn "GitHub API is not reachable: $($_.Exception.Message)"
-    Write-Warn "Trying the release redirect instead."
-    $tag = Get-LatestTagByRedirect
-    if ($tag) {
-        $ver = Get-VersionNumber $tag
-        if ($ver) {
-            $name = "devclean-win-x64-$ver.zip"
-            $base = "$Repo/releases/download/$tag/$name"
-            $asset = [pscustomobject]@{ name = $name; browser_download_url = $base }
-            $sumAsset = [pscustomobject]@{ name = ($name + ".sha256"); browser_download_url = ($base + ".sha256") }
-        }
-    }
-}
+$tag = Get-LatestTag
 
 $latestVersion = Get-VersionNumber $tag
 if (-not $latestVersion) {
@@ -288,12 +269,12 @@ if (-not $latestVersion) {
     return
 }
 
-if (-not $asset) {
-    Write-Err "No devclean zip found in the latest release."
-    Write-Host ""
-    Wait-ForEnter
-    return
-}
+# The asset names follow a fixed pattern, so the download URLs can be
+# built from the tag alone. No API call needed.
+$zipName = "devclean-win-x64-$latestVersion.zip"
+$downloadUrl = "$Repo/releases/download/$tag/$zipName"
+$asset = [pscustomobject]@{ name = $zipName; browser_download_url = $downloadUrl }
+$sumAsset = [pscustomobject]@{ name = ($zipName + ".sha256"); browser_download_url = ($downloadUrl + ".sha256") }
 
 $installed = Get-InstalledVersion
 if ($installed) {
@@ -310,7 +291,7 @@ if ($installed) {
 }
 
 $ok = $false
-if (Install-FromRelease $asset $release) { $ok = $true }
+if (Install-FromRelease $asset $sumAsset) { $ok = $true }
 if (-not $ok) { if (Install-FromSource) { $ok = $true } }
 if (-not $ok) { if (Install-ViaPyPI) { $ok = $true } }
 

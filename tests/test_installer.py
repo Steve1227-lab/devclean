@@ -98,10 +98,13 @@ def test_install_script_enables_tls12():
 
 
 def test_install_script_survives_api_outage():
-    """API 挂了也要能装：改走 releases/latest 重定向。"""
+    """主路径不依赖 api.github.com：靠 releases/latest 的重定向拿版本。"""
     text = _text(INSTALL)
-    assert "Get-LatestTagByRedirect" in text
+    assert "function Get-LatestTag" in text
+    assert "/releases/tag/" in text
     assert "releases/download" in text
+    # API 只能作为次要路径出现一次
+    assert text.count("Invoke-RestMethod") == 1
 
 
 def test_install_script_traps_unexpected_errors():
