@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.8.1
+
+修「运行 install.ps1 后窗口直接闪退」。
+
+- **不再用 `exit`**：`irm | iex` 场景下 `exit` 会直接结束用户的
+  PowerShell 会话，窗口当场关闭，错误信息根本来不及看。
+  现在所有分支都改成 `return`
+- **强制 TLS 1.2**：Windows PowerShell 5.1 默认协商 TLS 1.0，
+  GitHub API 会直接失败。脚本开头显式启用 TLS 1.2 / 1.3
+- **API 挂了也能装**：拿不到 Release 元数据时，改用
+  `releases/latest` 的重定向地址解析版本号，直接拼出下载链接
+- **出错不再闪退**：脚本顶层加 `trap`，以文件方式运行时
+  出错会停在窗口里等你按回车
+- **下载更快**：关掉 Invoke-WebRequest 的进度条
+
 ## v0.8.0
 
 安装器与发布链路的安全加固。

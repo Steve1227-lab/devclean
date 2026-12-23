@@ -14,6 +14,34 @@
 
 $ErrorActionPreference = "Stop"
 
+# True when the script runs as a file (double clicked), false for
+# "irm ... | iex". Only the file case needs to pause before the window
+# closes, otherwise the error would scroll away unseen.
+$script:InvokedAsFile = [bool]$MyInvocation.MyCommand.Path
+
+# Catch anything unexpected so the window does not just disappear.
+trap {
+    Write-Host ""
+    Write-Host "XX  Unexpected error: $($_.Exception.Message)" -ForegroundColor Red
+    if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray }
+    Wait-ForEnter
+    break
+}
+
+# PowerShell 5.1 negotiates TLS 1.0 by default and GitHub refuses it,
+# which makes every API call fail with a cryptic SSL error.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+} catch { }
+try {
+    if (([Net.SecurityProtocolType]::Tls13 -band [Net.ServicePointManager]::SecurityProtocol) -eq 0) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
+    }
+} catch { }
+
+# Downloading a 18 MB file with the progress bar is much slower.
+$ProgressPreference = "SilentlyContinue"
+
 $Repo = "https://github.com/Steve1227-lab/devclean"
 $InstallDir = Join-Path $env:LOCALAPPDATA "devclean\bin"
 $ExePath = Join-Path $InstallDir "devclean.exe"
@@ -70,6 +98,35 @@ function Get-GitHubRelease {
 
 function Get-RemoteFile($url, $outPath) {
     Invoke-WebRequest -Uri $url -OutFile $outPath -UseBasicParsing -TimeoutSec 300
+}
+
+function Get-LatestTagByRedirect {
+    # Fallback when the GitHub API is unreachable: /releases/latest
+    # redirects to /releases/tag/<tag>, and that tag carries the version.
+    try {
+        $request = [System.Net.HttpWebRequest]::Create("$Repo/releases/latest")
+        $request.AllowAutoRedirect = $true
+        $request.Timeout = 30000
+        $request.UserAgent = "devclean-installer"
+        $response = $request.GetResponse()
+        $url = $response.ResponseUri.AbsoluteUri
+        $response.Close()
+        if ($url -match '/releases/tag/([^/?#]+)') { return $Matches[1] }
+    } catch {
+        Write-Warn "Redirect lookup failed: $($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Wait-ForEnter {
+    # Keep the window open when the script is double clicked, so the
+    # error message is actually readable. With "irm | iex" there is no
+    # window to close and the output stays in the terminal.
+    try {
+        if ($script:InvokedAsFile -and (-not [Console]::IsInputRedirected)) {
+            [void](Read-Host "Press Enter to close")
+        }
+    } catch { }
 }
 
 function Add-ToPath {
@@ -191,27 +248,51 @@ function Install-ViaPyPI {
 
 Write-Step "Looking up the latest release"
 
+# The GitHub API gives us the release metadata. If it is unreachable we
+# still want to install: /releases/latest redirects to /releases/tag/<tag>
+# and the download URLs can be built from that tag.
+$tag = $null
+$asset = $null
+$sumAsset = $null
+
 try {
     $release = Invoke-RestMethod -Uri "$Repo/releases/latest" -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
+    $tag = [string]$release.tag_name
+    $asset = $release.assets | Where-Object { $_.name -match '^devclean.*[.]zip$' } | Select-Object -First 1
+    if ($asset) {
+        $sumAsset = $release.assets | Where-Object { $_.name -eq ($asset.name + ".sha256") } | Select-Object -First 1
+    }
 } catch {
-    Write-Err "Cannot reach GitHub: $($_.Exception.Message)"
+    Write-Warn "GitHub API is not reachable: $($_.Exception.Message)"
+    Write-Warn "Trying the release redirect instead."
+    $tag = Get-LatestTagByRedirect
+    if ($tag) {
+        $ver = Get-VersionNumber $tag
+        if ($ver) {
+            $name = "devclean-win-x64-$ver.zip"
+            $base = "$Repo/releases/download/$tag/$name"
+            $asset = [pscustomobject]@{ name = $name; browser_download_url = $base }
+            $sumAsset = [pscustomobject]@{ name = ($name + ".sha256"); browser_download_url = ($base + ".sha256") }
+        }
+    }
+}
+
+$latestVersion = Get-VersionNumber $tag
+if (-not $latestVersion) {
+    Write-Err "Could not determine the latest version."
     Write-Host ""
     Write-Host "Manual download instead:" -ForegroundColor Yellow
     Write-Host "  $Repo/releases/latest"
-    exit 1
+    Write-Host ""
+    Wait-ForEnter
+    return
 }
 
-$tag = [string]$release.tag_name
-$latestVersion = Get-VersionNumber $tag
-if (-not $latestVersion) {
-    Write-Err "Unexpected tag name: $tag"
-    exit 1
-}
-
-$asset = $release.assets | Where-Object { $_.name -match '^devclean.*\.zip$' } | Select-Object -First 1
 if (-not $asset) {
     Write-Err "No devclean zip found in the latest release."
-    exit 1
+    Write-Host ""
+    Wait-ForEnter
+    return
 }
 
 $installed = Get-InstalledVersion
@@ -219,7 +300,9 @@ if ($installed) {
     $cmp = Compare-Version $installed $latestVersion
     if ($cmp -ge 0) {
         Write-Ok "Already up to date: v$installed (latest is v$latestVersion)"
-        exit 0
+        Write-Host ""
+        Wait-ForEnter
+        return
     }
     Write-Step "Upgrading v$installed -> v$latestVersion"
 } else {
@@ -238,7 +321,9 @@ if (-not $ok) {
     Write-Host "     $Repo/releases/latest"
     Write-Host "  2) Install from source with Python:"
     Write-Host "     pip install https://github.com/Steve1227-lab/devclean/archive/refs/heads/main.zip"
-    exit 1
+    Write-Host ""
+    Wait-ForEnter
+    return
 }
 
 # --- verify -------------------------------------------------------------

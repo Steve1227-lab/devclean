@@ -81,3 +81,31 @@ def test_release_workflow_publishes_checksum():
     assert "Get-FileHash" in text
     assert ".sha256" in text
     assert "Out-File" in text
+
+
+def test_install_script_never_exits_the_shell():
+    """exit 会直接关掉用户的 PowerShell 窗口（irm | iex 场景下必闪退）。"""
+    text = _text(INSTALL)
+    assert "exit 0" not in text
+    assert "exit 1" not in text
+
+
+def test_install_script_enables_tls12():
+    """PS 5.1 默认协商 TLS 1.0，GitHub API 会直接失败。"""
+    text = _text(INSTALL)
+    assert "SecurityProtocol" in text
+    assert "Tls12" in text
+
+
+def test_install_script_survives_api_outage():
+    """API 挂了也要能装：改走 releases/latest 重定向。"""
+    text = _text(INSTALL)
+    assert "Get-LatestTagByRedirect" in text
+    assert "releases/download" in text
+
+
+def test_install_script_traps_unexpected_errors():
+    """脚本模式下出错不能闪退，要把错误留在窗口里。"""
+    text = _text(INSTALL)
+    assert "trap {" in text
+    assert "Wait-ForEnter" in text
