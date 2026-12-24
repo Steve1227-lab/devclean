@@ -116,6 +116,27 @@ function Get-LatestTag {
     return $null
 }
 
+function Get-LatestVersionFromRaw {
+    # Last resort: a pointer file on the raw channel.
+    # raw.githubusercontent.com stays reachable even when github.com and
+    # api.github.com do not, so this is the one path that always works.
+    try {
+        $url = "https://raw.githubusercontent.com/Steve1227-lab/devclean/assets/dist/latest.txt"
+        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+        $text = $null
+        if ($curl) {
+            $text = (& $curl.Source -sSL --fail --connect-timeout 20 --max-time 90 --retry 2 --retry-delay 2 -4 $url 2>$null) | Out-String
+        } else {
+            $text = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 90).Content
+        }
+        $version = Get-VersionNumber $text
+        if ($version) { return $version }
+    } catch {
+        Write-Warn "Raw pointer lookup failed: $($_.Exception.Message)"
+    }
+    return $null
+}
+
 function Get-FileWithCurl($url, $outPath) {
     # curl.exe ships with Windows 10 1803+. It uses the system TLS stack,
     # can force IPv4 (fixes IPv6 black holes) and has its own retry logic.
@@ -307,6 +328,14 @@ $sumAsset = $null
 $tag = Get-LatestTag
 
 $latestVersion = Get-VersionNumber $tag
+if (-not $latestVersion) {
+    # github.com and the API are both unusable: ask the raw channel.
+    $latestVersion = Get-LatestVersionFromRaw
+    if ($latestVersion) {
+        $tag = "v$latestVersion"
+        Write-Ok "Latest version resolved through the raw channel: v$latestVersion"
+    }
+}
 if (-not $latestVersion) {
     Write-Err "Could not determine the latest version."
     Write-Host ""

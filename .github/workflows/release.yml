@@ -102,6 +102,8 @@ jobs:
           git config user.name "github-actions[bot]"
           mkdir -p /tmp/assets/dist
           cp dist/devclean-win-x64-*.zip dist/devclean-win-x64-*.zip.sha256 /tmp/assets/dist/
+          # 指针文件：连版本号都拿不到时，安装器可以从 raw 通道读到
+          echo "${{ github.ref_name }}" | sed 's/^v//' > /tmp/assets/dist/latest.txt
           git fetch origin assets || true
           git checkout -B assets
           rm -rf dist
