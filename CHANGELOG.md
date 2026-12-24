@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.4
+
+- 修 CI 同步 assets 分支时产物没进去：dist/ 在 .gitignore 里，
+  `git add -A` 不会带上，需要 `git add -f dist`
+
 ## v0.8.3
 
 针对实机反馈的「装不上」和「装完却报别人的版本」。

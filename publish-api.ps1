@@ -19,7 +19,7 @@ param(
     [string]$Owner = "Steve1227-lab",
     [string]$Repo = "devclean",
     [string]$SourceDir = ".",
-    [string]$Tag = "v0.8.0"
+    [string]$Tag = "v0.8.4"
 )
 
 $ErrorActionPreference = "Stop"

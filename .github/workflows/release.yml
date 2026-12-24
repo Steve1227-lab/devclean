@@ -108,5 +108,7 @@ jobs:
           mkdir -p dist
           cp /tmp/assets/dist/* dist/
           git add -A
+          # dist/ is in .gitignore, so it has to be added explicitly
+          git add -f dist || true
           git commit -m "assets: ${{ github.ref_name }}" || true
           git push origin assets
