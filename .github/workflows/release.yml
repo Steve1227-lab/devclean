@@ -111,4 +111,5 @@ jobs:
           # dist/ is in .gitignore, so it has to be added explicitly
           git add -f dist || true
           git commit -m "assets: ${{ github.ref_name }}" || true
-          git push origin assets
+          # 浅克隆会导致 non-fast-forward，assets 是我们独占的产物分支，直接强推
+          git push --force origin assets
