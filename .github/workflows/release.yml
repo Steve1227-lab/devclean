@@ -90,3 +90,23 @@ jobs:
 
             压缩包的 SHA256 校验值见同名 .sha256 文件，安装器会自动校验。
 
+
+      - name: 同步到 assets 分支（raw 下载通道）
+        continue-on-error: true
+        shell: bash
+        run: |
+          # 有些网络连不上 github.com，但 raw.githubusercontent.com 通。
+          # 把产物同步到 assets 分支，安装器就能从 raw 直接拉。
+          set -e
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          mkdir -p /tmp/assets/dist
+          cp dist/devclean-win-x64-*.zip dist/devclean-win-x64-*.zip.sha256 /tmp/assets/dist/
+          git fetch origin assets || true
+          git checkout -B assets
+          rm -rf dist
+          mkdir -p dist
+          cp /tmp/assets/dist/* dist/
+          git add -A
+          git commit -m "assets: ${{ github.ref_name }}" || true
+          git push origin assets

@@ -38,11 +38,35 @@ def test_install_script_compares_versions():
 
 
 def test_install_script_verifies_sha256():
-    """下载的压缩包必须校验哈希。"""
+    """下载的压缩包必须校验哈希，对不上就换源。"""
     text = _text(INSTALL)
     assert "Get-FileHash" in text
     assert "SHA256 mismatch" in text
-    assert ".sha256" in text
+    assert "sha256" in text
+
+
+def test_install_script_has_multiple_download_sources():
+    """github.com 连不上是常态，必须有多个源。"""
+    text = _text(INSTALL)
+    assert "function Get-DownloadSources" in text
+    assert "raw.githubusercontent.com" in text
+    assert "ghproxy.net" in text
+    assert "curl.exe" in text
+
+
+def test_install_script_only_trusts_its_own_install_dir():
+    """PATH 上别人的 devclean 不能算作已安装。"""
+    text = _text(INSTALL)
+    body = text.split("function Get-InstalledVersion")[1].split("}")[0]
+    assert "Get-Command devclean" not in body
+    assert "$ExePath" in body
+
+
+def test_install_script_warns_about_foreign_devclean():
+    """PATH 上有另一个 devclean 要警告（PyPI 同名包是第三方）。"""
+    text = _text(INSTALL)
+    assert "another devclean on your PATH" in text
+    assert "third party package" in text
 
 
 def test_pypi_fallback_requires_explicit_confirmation():

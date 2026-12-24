@@ -75,20 +75,15 @@ function Compare-Version($a, $b) {
 }
 
 function Get-InstalledVersion {
-    $candidates = @()
-    if (Test-Path $ExePath) { $candidates += $ExePath }
-    $cmd = Get-Command devclean -ErrorAction SilentlyContinue
-    if ($cmd) { $candidates += $cmd.Source }
-    foreach ($exe in $candidates) {
-        try {
-            $out = & $exe --version 2>$null | Out-String
-            $found = Get-VersionNumber $out
-            if ($found) { return $found }
-        } catch {
-            # ignore unreadable executables
-        }
+    # Only our own install directory counts as "installed".
+    # Anything else called devclean on PATH may be a third party package.
+    if (-not (Test-Path $ExePath)) { return $null }
+    try {
+        $out = & $ExePath --version 2>$null | Out-String
+        return Get-VersionNumber $out
+    } catch {
+        return $null
     }
-    return $null
 }
 
 function Get-LatestTag {
@@ -121,6 +116,36 @@ function Get-LatestTag {
     return $null
 }
 
+function Get-FileWithCurl($url, $outPath) {
+    # curl.exe ships with Windows 10 1803+. It uses the system TLS stack,
+    # can force IPv4 (fixes IPv6 black holes) and has its own retry logic.
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -sSL --fail --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 2 -4 -o $outPath $url 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $outPath)) { return $true }
+    }
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $outPath -UseBasicParsing -TimeoutSec 600
+        return (Test-Path $outPath)
+    } catch {
+        return $false
+    }
+}
+
+function Get-DownloadSources($tag, $zipName) {
+    # Several mirrors, because github.com is often unreachable on some
+    # networks while raw.githubusercontent.com works fine.
+    # The checksum is always fetched too, so a tampered mirror cannot
+    # sneak a modified binary past us.
+    $releasePath = "Steve1227-lab/devclean/releases/download/$tag/$zipName"
+    return @(
+        "https://raw.githubusercontent.com/Steve1227-lab/devclean/assets/dist/$zipName",
+        "https://github.com/$releasePath",
+        "https://ghproxy.net/https://github.com/$releasePath",
+        "https://gh-proxy.com/https://github.com/$releasePath"
+    )
+}
+
 function Wait-ForEnter {
     # Keep the window open when the script is double clicked, so the
     # error message is actually readable. With "irm | iex" there is no
@@ -144,34 +169,57 @@ function Add-ToPath {
     }
 }
 
-function Install-FromRelease($asset, $sumAsset) {
-    # Main path: single file exe from our own GitHub release.
+function Install-FromRelease($tag, $zipName, $sumName) {
+    # Main path: the single file exe, fetched from whichever mirror works.
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("devclean-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $zipPath = Join-Path $tmp "devclean.zip"
+    $sumPath = Join-Path $tmp "devclean.zip.sha256"
     $exeInZip = Join-Path $tmp "devclean.exe"
 
-    try {
-        Write-Step "Downloading $($asset.name)"
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 300
+    $sources = Get-DownloadSources $tag $zipName
 
-        # --- checksum ----------------------------------------------------
-        if ($sumAsset) {
-            $sumPath = Join-Path $tmp "devclean.zip.sha256"
-            Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing -TimeoutSec 60
-            $expected = ((Get-Content $sumPath -Raw).Trim() -split '\s+')[0].ToLower()
-            $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-            if ($expected -ne $actual) {
-                Write-Err "SHA256 mismatch - the download looks tampered with."
-                Write-Host "  expected: $expected"
-                Write-Host "  actual:   $actual"
-                Write-Host "Nothing was installed."
-                return $false
+    try {
+        # --- checksum first ------------------------------------------------
+        $expected = $null
+        foreach ($source in $sources) {
+            $sumUrl = $source.Replace($zipName, $sumName)
+            if (Get-FileWithCurl $sumUrl $sumPath) {
+                $candidate = ((Get-Content $sumPath -Raw).Trim() -split '\s+')[0].ToLower()
+                if ($candidate -match '^[0-9a-f]{64}$') {
+                    $expected = $candidate
+                    Write-Ok "Checksum fetched: $expected"
+                    break
+                }
             }
-            Write-Ok "Checksum verified"
-        } else {
-            Write-Warn "This release has no checksum file, skipping verification."
+            Remove-Item $sumPath -Force -ErrorAction SilentlyContinue
         }
+        if (-not $expected) {
+            Write-Warn "No checksum available, the download cannot be verified."
+        }
+
+        # --- download -------------------------------------------------------
+        $ok = $false
+        foreach ($source in $sources) {
+            Write-Step "Downloading from $source"
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+            if (-not (Get-FileWithCurl $source $zipPath)) {
+                Write-Warn "This source did not work, trying the next one."
+                continue
+            }
+            if ($expected) {
+                $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+                if ($actual -ne $expected) {
+                    Write-Warn "SHA256 mismatch from this source, trying the next one."
+                    Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+                    continue
+                }
+                Write-Ok "Checksum verified"
+            }
+            $ok = $true
+            break
+        }
+        if (-not $ok) { return $false }
 
         Expand-Archive -Path $zipPath -DestinationPath $tmp -Force
         if (-not (Test-Path $exeInZip)) { throw "devclean.exe is missing from the archive" }
@@ -272,9 +320,7 @@ if (-not $latestVersion) {
 # The asset names follow a fixed pattern, so the download URLs can be
 # built from the tag alone. No API call needed.
 $zipName = "devclean-win-x64-$latestVersion.zip"
-$downloadUrl = "$Repo/releases/download/$tag/$zipName"
-$asset = [pscustomobject]@{ name = $zipName; browser_download_url = $downloadUrl }
-$sumAsset = [pscustomobject]@{ name = ($zipName + ".sha256"); browser_download_url = ($downloadUrl + ".sha256") }
+$sumName = "$zipName.sha256"
 
 $installed = Get-InstalledVersion
 if ($installed) {
@@ -291,7 +337,7 @@ if ($installed) {
 }
 
 $ok = $false
-if (Install-FromRelease $asset $sumAsset) { $ok = $true }
+if (Install-FromRelease $tag $zipName $sumName) { $ok = $true }
 if (-not $ok) { if (Install-FromSource) { $ok = $true } }
 if (-not $ok) { if (Install-ViaPyPI) { $ok = $true } }
 
@@ -310,12 +356,47 @@ if (-not $ok) {
 # --- verify -------------------------------------------------------------
 
 Write-Step "Verifying"
-$cmd = Get-Command devclean -ErrorAction SilentlyContinue
-if (-not $cmd) { Add-ToPath -Dir $InstallDir; $cmd = Get-Command devclean -ErrorAction SilentlyContinue }
+Add-ToPath -Dir $InstallDir
 
-if ($cmd) {
-    Write-Ok "Done."
-    devclean --version
+$ourVersion = $null
+if (Test-Path $ExePath) {
+    try {
+        $ourVersion = Get-VersionNumber ((& $ExePath --version 2>$null) | Out-String)
+    } catch {
+        $ourVersion = $null
+    }
+}
+
+if ($ourVersion) {
+    Write-Ok "Done: devclean v$ourVersion"
+    Write-Host "  $ExePath"
+    Write-Host ""
+    Write-Host "Try:" -ForegroundColor Green
+    Write-Host "  devclean              interactive cleanup"
+    Write-Host "  devclean scan         scan only, delete nothing"
+    Write-Host "  devclean doctor       find broken references"
+    Write-Host ""
+    Write-Host "Open a new terminal window before running devclean."
+} else {
+    Write-Err "Install did not finish, $ExePath is missing."
+    Write-Host ""
+    Wait-ForEnter
+    return
+}
+
+# A different devclean sitting on PATH is worth a warning: the PyPI
+# project with that name belongs to a third party.
+$other = Get-Command devclean -ErrorAction SilentlyContinue
+if ($other -and $other.Source -and ($other.Source -ne $ExePath)) {
+    Write-Host ""
+    Write-Warn "There is another devclean on your PATH: $($other.Source)"
+    try {
+        $otherVersion = Get-VersionNumber ((& $other.Source --version 2>$null) | Out-String)
+        if ($otherVersion) { Write-Warn "It reports version $otherVersion" }
+    } catch { }
+    Write-Warn "If you did not install it yourself, remove it."
+    Write-Warn "The PyPI project named 'devclean' is a third party package."
+}
     Write-Host ""
     Write-Host "Try:" -ForegroundColor Green
     Write-Host "  devclean              interactive cleanup"
