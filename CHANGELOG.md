@@ -1,5 +1,22 @@
 # Changelog
 
+## 未发布（仅安装器改动，exe 版本仍为 0.8.5）
+
+安装器改动的生效方式是直接读 main 分支的 install.ps1，
+所以推上去就生效，不需要重新发 Release。
+
+- **三个分支说清楚**：
+  - 什么都没装 → `No devclean found, installing v0.8.5`
+  - 装了旧版本 → `Found devclean v0.8.4, upgrading to v0.8.5`（删掉旧的换新的）
+  - 已经是最新 → `Already up to date`，跳过下载
+- **PATH 上有旧的同名 devclean 就真的删掉**：装在 Python Scripts 目录里的
+  那个是 pip 装的第三方包（实测报 v0.2.0），它排在 PATH 前面会一直
+  抢在前面，用户敲 devclean 跑到的还是旧货。现在安装器会自动
+  `pip uninstall -y devclean` 把它清掉；不是 pip 装的则只警告，不乱删
+- **我们的目录插到 PATH 最前面**，不再是追加到末尾（追加会让先存在的
+  同名程序永远赢）
+- **已经是最新时也会修 PATH**，不再直接 return 掉
+
 ## v0.8.5
 
 安装入口改成一条干净的命令，并修掉一个让用户根本装不上的语法错误。

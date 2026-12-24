@@ -107,6 +107,10 @@ pip install https://github.com/Steve1227-lab/devclean/archive/refs/heads/main.zi
 
 ### ⚠️ 关于 PyPI 上的 `devclean`
 
+安装器在 PATH 上发现旧的同名 `devclean`（pip 装的那种）时会自动
+`pip uninstall` 掉它，并把我们的目录提到 PATH 最前面，
+免得旧货一直抢在前面。
+
 **PyPI 上名为 `devclean` 的项目不是我们发布的**，那是第三方包，
 而且已经被报告为恶意。**不要装它。**
 

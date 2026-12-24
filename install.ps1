@@ -175,6 +175,47 @@ function Get-DownloadSources($tag, $zipName) {
     )
 }
 
+function Get-ShadowDevclean {
+    # Every devclean on PATH that is not the one we installed.
+    $shadows = @()
+    $cmds = @(Get-Command devclean -All -ErrorAction SilentlyContinue)
+    foreach ($cmd in $cmds) {
+        if (-not $cmd.Source) { continue }
+        if ($cmd.Source -eq $ExePath) { continue }
+        $shadows += $cmd
+    }
+    return $shadows
+}
+
+function Remove-ShadowDevclean($cmd) {
+    # A devclean that lives in a Python Scripts folder was installed by
+    # pip. It is an older copy that shadows the new one on PATH.
+    # Uninstall the package so no stale metadata is left behind.
+    $dir = Split-Path $cmd.Source -Parent
+    if ($dir -notmatch 'python') {
+        Write-Warn "This one does not look like a pip install, leaving it alone:"
+        Write-Warn "  $($cmd.Source)"
+        return $false
+    }
+
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $python) {
+        Write-Warn "Python not found, cannot uninstall the old copy by hand:"
+        Write-Warn "  $($cmd.Source)"
+        return $false
+    }
+
+    Write-Step "Removing the old pip-installed devclean"
+    & $python.Source -m pip uninstall -y devclean
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "pip uninstall failed. Remove this file by hand:"
+        Write-Warn "  $($cmd.Source)"
+        return $false
+    }
+    Write-Ok "Removed the old pip-installed devclean"
+    return $true
+}
+
 function Wait-ForEnter {
     # Keep the window open when the script is double clicked, so the
     # error message is actually readable. When it is piped into iex
@@ -188,14 +229,33 @@ function Wait-ForEnter {
 
 function Add-ToPath {
     param([string]$Dir)
+    # Our directory goes FIRST, never last.
+    # A program with the same name may already sit on PATH (the third
+    # party PyPI package called devclean, for example). Appending would
+    # let that one win, and the user would keep running it by accident.
+    $target = $Dir.TrimEnd('\')
     $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
     if (-not $userPath) { $userPath = "" }
-    if ($userPath -notlike "*$Dir*") {
-        [System.Environment]::SetEnvironmentVariable("Path", "$userPath;$Dir", "User")
+
+    $kept = @()
+    foreach ($part in ($userPath -split ';')) {
+        if (-not $part) { continue }
+        if ($part.Trim().TrimEnd('\') -eq $target) { continue }
+        $kept += $part
     }
-    if ($env:Path -notlike "*$Dir*") {
-        $env:Path = "$env:Path;$Dir"
+    $newPath = (@($Dir) + $kept) -join ';'
+    if ($newPath -ne $userPath) {
+        [System.Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     }
+
+    # Same for the shell that is running right now.
+    $keptNow = @()
+    foreach ($part in ($env:Path -split ';')) {
+        if (-not $part) { continue }
+        if ($part.Trim().TrimEnd('\') -eq $target) { continue }
+        $keptNow += $part
+    }
+    $env:Path = (@($Dir) + $keptNow) -join ';'
 }
 
 function Install-FromRelease($tag, $zipName, $sumName) {
@@ -344,35 +404,56 @@ $tag = "v$latestVersion"
 $zipName = "devclean-win-x64-$latestVersion.zip"
 $sumName = "$zipName.sha256"
 
+# --- decide what has to happen ----------------------------------------
+#   nothing installed  -> install the latest one
+#   an older version   -> remove it and install the latest one
+#   already the newest -> skip the download
 $installed = Get-InstalledVersion
+$needInstall = $true
 if ($installed) {
     $cmp = Compare-Version $installed $latestVersion
     if ($cmp -ge 0) {
         Write-Ok "Already up to date: v$installed (latest is v$latestVersion)"
+        $needInstall = $false
+    } else {
+        Write-Step "Found devclean v$installed, upgrading to v$latestVersion"
+    }
+} else {
+    Write-Step "No devclean found, installing v$latestVersion"
+}
+
+# --- an older devclean from pip has to go, it shadows ours on PATH -----
+foreach ($shadow in (Get-ShadowDevclean)) {
+    $shadowVersion = $null
+    try {
+        $shadowVersion = Get-VersionNumber ((& $shadow.Source --version 2>$null) | Out-String)
+    } catch { }
+    Write-Warn "Another devclean is on your PATH: $($shadow.Source)"
+    if ($shadowVersion) { Write-Warn "It reports version $shadowVersion" }
+    if (Remove-ShadowDevclean $shadow) {
+        Write-Ok "The old copy is gone, the new devclean takes over from now on."
+    } else {
+        Write-Warn "It may still shadow the new one. Remove it by hand."
+    }
+}
+
+if ($needInstall) {
+    $ok = $false
+    if (Install-FromRelease $tag $zipName $sumName) { $ok = $true }
+    if (-not $ok) { if (Install-FromSource) { $ok = $true } }
+    if (-not $ok) { if (Install-ViaPyPI) { $ok = $true } }
+
+    if (-not $ok) {
+        Write-Host ""
+        Write-Host "Automatic install failed. Pick one:" -ForegroundColor Red
+        Write-Host "  1) Download the single file exe (recommended, no Python):"
+        Write-Host "     $Repo/releases/latest"
+        Write-Host "  2) Install from source with Python:"
+        Write-Host "     pip install https://github.com/Steve1227-lab/devclean/archive/refs/heads/main.zip"
         Write-Host ""
         Wait-ForEnter
         return
     }
-    Write-Step "Upgrading v$installed -> v$latestVersion"
-} else {
-    Write-Step "Installing v$latestVersion"
-}
-
-$ok = $false
-if (Install-FromRelease $tag $zipName $sumName) { $ok = $true }
-if (-not $ok) { if (Install-FromSource) { $ok = $true } }
-if (-not $ok) { if (Install-ViaPyPI) { $ok = $true } }
-
-if (-not $ok) {
-    Write-Host ""
-    Write-Host "Automatic install failed. Pick one:" -ForegroundColor Red
-    Write-Host "  1) Download the single file exe (recommended, no Python):"
-    Write-Host "     $Repo/releases/latest"
-    Write-Host "  2) Install from source with Python:"
-    Write-Host "     pip install https://github.com/Steve1227-lab/devclean/archive/refs/heads/main.zip"
-    Write-Host ""
-    Wait-ForEnter
-    return
 }
 
 # --- verify -------------------------------------------------------------
@@ -399,18 +480,21 @@ if ($ourVersion) {
     return
 }
 
-# A different devclean sitting on PATH is worth a warning: the PyPI
-# project with that name belongs to a third party.
-$other = Get-Command devclean -ErrorAction SilentlyContinue
-if ($other -and $other.Source -and ($other.Source -ne $ExePath)) {
+# Anything left on PATH under the same name is worth a warning: the
+# PyPI project with that name belongs to a third party.
+$left = Get-ShadowDevclean
+if ($left.Count -gt 0) {
     Write-Host ""
-    Write-Warn "There is another devclean on your PATH: $($other.Source)"
-    try {
-        $otherVersion = Get-VersionNumber ((& $other.Source --version 2>$null) | Out-String)
-        if ($otherVersion) { Write-Warn "It reports version $otherVersion" }
-    } catch { }
-    Write-Warn "If you did not install it yourself, remove it."
-    Write-Warn "The PyPI project named 'devclean' is a third party package."
+    foreach ($other in $left) {
+        Write-Warn "There is another devclean on your PATH: $($other.Source)"
+        try {
+            $otherVersion = Get-VersionNumber ((& $other.Source --version 2>$null) | Out-String)
+            if ($otherVersion) { Write-Warn "It reports version $otherVersion" }
+        } catch { }
+        Write-Warn "If you did not install it yourself, remove it."
+        Write-Warn "The PyPI project named 'devclean' is a third party package."
+        Write-Warn "Remove it with: pip uninstall devclean"
+    }
 }
 
 Write-Host ""

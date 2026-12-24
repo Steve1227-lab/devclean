@@ -280,3 +280,60 @@ def test_entrypoint_keeps_the_out_string_step():
         assert entry in text, doc.name
         # 少了 Out-String 的裸管道版不能出现在文档里
         assert "install.ps1 | iex" not in text, doc.name
+
+
+def test_install_script_has_the_three_install_branches():
+    """三种情况必须各有明确说法。
+
+    什么都没装   -> 装最新的
+    装了旧版本   -> 删掉旧的，装最新的
+    已经是最新   -> 跳过下载
+    """
+    text = _text(INSTALL)
+    main = text.split("# --- decide what has to happen ---")[1]
+    assert "No devclean found, installing v$latestVersion" in main
+    assert "Found devclean v$installed, upgrading to v$latestVersion" in main
+    assert "Already up to date: v$installed" in main
+    # 三个分支由 needInstall 一个开关决定
+    assert "$needInstall = $true" in main
+    assert "$needInstall = $false" in main
+    # 已经是最新的时候，下载那段必须被跳过
+    assert "if ($needInstall) {" in main
+
+
+def test_up_to_date_branch_still_repairs_path():
+    """已经是最新也要修 PATH，不能直接 return 掉。
+
+    早先的安装把目录追加到了 PATH 末尾，同名程序就会抢在前面。
+    """
+    text = _text(INSTALL)
+    main = text.split("# --- decide what has to happen ---")[1]
+    block = main.split("if ($cmp -ge 0) {")[1].split("$needInstall = $false")[0]
+    assert "return" not in block, "已是最新时直接 return，PATH 就永远修不好"
+
+
+def test_install_dir_goes_first_on_path():
+    """我们的目录必须排在 PATH 最前面。
+
+    追加到末尾的话，PATH 上先存在的同名程序（PyPI 的第三方 devclean）
+    会一直抢在前面，用户敲 devclean 跑到的还是旧的。
+    """
+    text = _text(INSTALL)
+    body = text.split("function Add-ToPath")[1].split("\nfunction ")[0]
+    assert "@($Dir) + $kept" in body
+    assert "@($Dir) + $keptNow" in body
+    # 不能再出现追加到末尾的老写法
+    assert '"$userPath;$Dir"' not in body
+
+
+def test_older_pip_copy_is_removed():
+    """PATH 上的旧版 devclean 要真的删掉，不能只是警告。"""
+    text = _text(INSTALL)
+    assert "function Get-ShadowDevclean" in text
+    assert "function Remove-ShadowDevclean" in text
+    assert "pip uninstall -y devclean" in text
+    main = text.split("# --- decide what has to happen ---")[1]
+    assert "Get-ShadowDevclean" in main
+    assert "Remove-ShadowDevclean" in main
+    # 旧版本升级时要说清楚是替换
+    assert "upgrading to v$latestVersion" in main
