@@ -1,11 +1,27 @@
-# DevClean installer (Windows PowerShell 5.1+ and PowerShell 7)
+# DevClean installer (Windows 10 1803+ / Windows 11, Windows PowerShell 5.1+)
 #
-#   irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
+#   curl.exe -sSL https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | Out-String -Width 1000 | iex
+#
+# Why curl.exe and not the usual "irm ... | iex":
+#   Windows PowerShell 5.1 runs on .NET Framework, which does not enable
+#   TLS 1.2 by default. Any HTTPS request made by PowerShell itself dies
+#   with "The underlying connection was closed" before a single byte
+#   arrives. That is why the classic one-liner needs a long
+#   SecurityProtocol prefix, and why users trip over it.
+#   curl.exe ships with Windows 10 1803 and newer, uses the system TLS
+#   stack and needs no prefix, no extra install and no admin rights.
+#
+# Why Out-String is in the pipeline:
+#   PowerShell splits the output of a native command into one string per
+#   line, so iex would receive line 1, line 2, line 3 and execute each
+#   one on its own. That breaks every function definition in this file.
+#   Out-String glues the lines back together into a single script.
+#   -Width 1000 keeps long lines from being wrapped.
 #
 # What it does:
-#   1. Ask GitHub for the latest release
+#   1. Find the latest release version
 #   2. Compare it with the installed version: upgrade / skip / fresh install
-#   3. Download the single-file exe (no Python needed)
+#   3. Download the single file exe (no Python needed)
 #   4. Verify the SHA256 checksum published with the release
 #   5. Put devclean.exe on PATH
 #
@@ -14,8 +30,8 @@
 
 $ErrorActionPreference = "Stop"
 
-# True when the script runs as a file (double clicked), false for
-# "irm ... | iex". Only the file case needs to pause before the window
+# True when the script runs as a file (double clicked), false when it is
+# piped into iex. Only the file case needs to pause before the window
 # closes, otherwise the error would scroll away unseen.
 $script:InvokedAsFile = [bool]$MyInvocation.MyCommand.Path
 
@@ -28,21 +44,11 @@ trap {
     break
 }
 
-# PowerShell 5.1 negotiates TLS 1.0 by default and GitHub refuses it,
-# which makes every API call fail with a cryptic SSL error.
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-} catch { }
-try {
-    if (([Net.SecurityProtocolType]::Tls13 -band [Net.ServicePointManager]::SecurityProtocol) -eq 0) {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls13
-    }
-} catch { }
-
-# Downloading a 18 MB file with the progress bar is much slower.
+# Downloading an 18 MB file with the progress bar is much slower.
 $ProgressPreference = "SilentlyContinue"
 
 $Repo = "https://github.com/Steve1227-lab/devclean"
+$RawBase = "https://raw.githubusercontent.com/Steve1227-lab/devclean/assets/dist"
 $InstallDir = Join-Path $env:LOCALAPPDATA "devclean\bin"
 $ExePath = Join-Path $InstallDir "devclean.exe"
 
@@ -74,6 +80,75 @@ function Compare-Version($a, $b) {
     return 0
 }
 
+function Get-Curl {
+    # curl.exe is the only network client we use. It is part of Windows
+    # 10 1803 and newer, so there is nothing to install.
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if (-not $curl) {
+        Write-Err "curl.exe was not found on this system."
+        Write-Host "It ships with Windows 10 1803 and newer. Please update Windows,"
+        Write-Host "or download devclean.exe manually from:"
+        Write-Host "  $Repo/releases/latest"
+        return $null
+    }
+    return $curl.Source
+}
+
+function Get-Text($url) {
+    $curl = Get-Curl
+    if (-not $curl) { return $null }
+    try {
+        $text = (& $curl -sSL --fail --connect-timeout 20 --max-time 90 --retry 2 --retry-delay 2 -4 $url 2>$null) | Out-String
+        if ($LASTEXITCODE -eq 0 -and $text) { return $text }
+    } catch {
+        Write-Warn "Request failed: $($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Get-File($url, $outPath) {
+    $curl = Get-Curl
+    if (-not $curl) { return $false }
+    try {
+        & $curl -sSL --fail --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 2 -4 -o $outPath $url 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $outPath)) { return $true }
+    } catch {
+        Write-Warn "Download failed: $($_.Exception.Message)"
+    }
+    return $false
+}
+
+function Get-LatestVersion {
+    # 1. A tiny pointer file on the raw channel. raw.githubusercontent.com
+    #    stays reachable on networks where github.com does not, and this
+    #    is the cheapest possible request.
+    $text = Get-Text "$RawBase/latest.txt"
+    $version = Get-VersionNumber $text
+    if ($version) { return $version }
+
+    # 2. Follow the /releases/latest redirect and read the tag from it.
+    $curl = Get-Curl
+    if ($curl) {
+        try {
+            $final = (& $curl -sSL --fail --connect-timeout 20 --max-time 60 -o NUL -w '%{url_effective}' "$Repo/releases/latest" 2>$null) | Out-String
+            if ($final -match '/releases/tag/([^/?\s]+)') {
+                $version = Get-VersionNumber $Matches[1]
+                if ($version) { return $version }
+            }
+        } catch {
+            Write-Warn "Release lookup failed: $($_.Exception.Message)"
+        }
+    }
+
+    # 3. The GitHub API as the last resort.
+    $json = Get-Text "$Repo/releases/latest"
+    if ($json -match '"tag_name"\s*:\s*"([^"]+)"') {
+        $version = Get-VersionNumber $Matches[1]
+        if ($version) { return $version }
+    }
+    return $null
+}
+
 function Get-InstalledVersion {
     # Only our own install directory counts as "installed".
     # Anything else called devclean on PATH may be a third party package.
@@ -86,73 +161,6 @@ function Get-InstalledVersion {
     }
 }
 
-function Get-LatestTag {
-    # Primary path: follow the /releases/latest redirect on github.com.
-    # This does not touch api.github.com at all, which is often the part
-    # that is blocked, rate limited or unreachable on some networks.
-    try {
-        $request = [System.Net.HttpWebRequest]::Create("$Repo/releases/latest")
-        $request.AllowAutoRedirect = $true
-        $request.Timeout = 30000
-        $request.UserAgent = "devclean-installer"
-        $response = $request.GetResponse()
-        $url = $response.ResponseUri.AbsoluteUri
-        $status = [int]$response.StatusCode
-        $response.Close()
-        if ($url -match '/releases/tag/([^/?#]+)') { return $Matches[1] }
-        Write-Warn "Unexpected redirect target (HTTP $status): $url"
-    } catch {
-        Write-Warn "Release redirect failed: $($_.Exception.Message)"
-    }
-
-    # Secondary path: the GitHub API.
-    try {
-        $release = Invoke-RestMethod -Uri "$Repo/releases/latest" -Headers @{ "User-Agent" = "devclean-installer" } -TimeoutSec 30
-        if ($release -and $release.tag_name) { return [string]$release.tag_name }
-        Write-Warn "The GitHub API returned no release data."
-    } catch {
-        Write-Warn "GitHub API failed: $($_.Exception.Message)"
-    }
-    return $null
-}
-
-function Get-LatestVersionFromRaw {
-    # Last resort: a pointer file on the raw channel.
-    # raw.githubusercontent.com stays reachable even when github.com and
-    # api.github.com do not, so this is the one path that always works.
-    try {
-        $url = "https://raw.githubusercontent.com/Steve1227-lab/devclean/assets/dist/latest.txt"
-        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-        $text = $null
-        if ($curl) {
-            $text = (& $curl.Source -sSL --fail --connect-timeout 20 --max-time 90 --retry 2 --retry-delay 2 -4 $url 2>$null) | Out-String
-        } else {
-            $text = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 90).Content
-        }
-        $version = Get-VersionNumber $text
-        if ($version) { return $version }
-    } catch {
-        Write-Warn "Raw pointer lookup failed: $($_.Exception.Message)"
-    }
-    return $null
-}
-
-function Get-FileWithCurl($url, $outPath) {
-    # curl.exe ships with Windows 10 1803+. It uses the system TLS stack,
-    # can force IPv4 (fixes IPv6 black holes) and has its own retry logic.
-    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($curl) {
-        & $curl.Source -sSL --fail --connect-timeout 20 --max-time 900 --retry 3 --retry-delay 2 -4 -o $outPath $url 2>$null
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $outPath)) { return $true }
-    }
-    try {
-        Invoke-WebRequest -Uri $url -OutFile $outPath -UseBasicParsing -TimeoutSec 600
-        return (Test-Path $outPath)
-    } catch {
-        return $false
-    }
-}
-
 function Get-DownloadSources($tag, $zipName) {
     # Several mirrors, because github.com is often unreachable on some
     # networks while raw.githubusercontent.com works fine.
@@ -160,7 +168,7 @@ function Get-DownloadSources($tag, $zipName) {
     # sneak a modified binary past us.
     $releasePath = "Steve1227-lab/devclean/releases/download/$tag/$zipName"
     return @(
-        "https://raw.githubusercontent.com/Steve1227-lab/devclean/assets/dist/$zipName",
+        "$RawBase/$zipName",
         "https://github.com/$releasePath",
         "https://ghproxy.net/https://github.com/$releasePath",
         "https://gh-proxy.com/https://github.com/$releasePath"
@@ -169,8 +177,8 @@ function Get-DownloadSources($tag, $zipName) {
 
 function Wait-ForEnter {
     # Keep the window open when the script is double clicked, so the
-    # error message is actually readable. With "irm | iex" there is no
-    # window to close and the output stays in the terminal.
+    # error message is actually readable. When it is piped into iex
+    # there is no window to close and the output stays in the terminal.
     try {
         if ($script:InvokedAsFile -and (-not [Console]::IsInputRedirected)) {
             [void](Read-Host "Press Enter to close")
@@ -205,7 +213,7 @@ function Install-FromRelease($tag, $zipName, $sumName) {
         $expected = $null
         foreach ($source in $sources) {
             $sumUrl = $source.Replace($zipName, $sumName)
-            if (Get-FileWithCurl $sumUrl $sumPath) {
+            if (Get-File $sumUrl $sumPath) {
                 $candidate = ((Get-Content $sumPath -Raw).Trim() -split '\s+')[0].ToLower()
                 if ($candidate -match '^[0-9a-f]{64}$') {
                     $expected = $candidate
@@ -224,7 +232,7 @@ function Install-FromRelease($tag, $zipName, $sumName) {
         foreach ($source in $sources) {
             Write-Step "Downloading from $source"
             Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-            if (-not (Get-FileWithCurl $source $zipPath)) {
+            if (-not (Get-File $source $zipPath)) {
                 Write-Warn "This source did not work, trying the next one."
                 continue
             }
@@ -319,23 +327,7 @@ function Install-ViaPyPI {
 
 Write-Step "Looking up the latest release"
 
-# Get the latest tag, then build the download URLs from it.
-# api.github.com is not required, see Get-LatestTag.
-$tag = $null
-$asset = $null
-$sumAsset = $null
-
-$tag = Get-LatestTag
-
-$latestVersion = Get-VersionNumber $tag
-if (-not $latestVersion) {
-    # github.com and the API are both unusable: ask the raw channel.
-    $latestVersion = Get-LatestVersionFromRaw
-    if ($latestVersion) {
-        $tag = "v$latestVersion"
-        Write-Ok "Latest version resolved through the raw channel: v$latestVersion"
-    }
-}
+$latestVersion = Get-LatestVersion
 if (-not $latestVersion) {
     Write-Err "Could not determine the latest version."
     Write-Host ""
@@ -345,9 +337,10 @@ if (-not $latestVersion) {
     Wait-ForEnter
     return
 }
+$tag = "v$latestVersion"
 
 # The asset names follow a fixed pattern, so the download URLs can be
-# built from the tag alone. No API call needed.
+# built from the version alone. No API call needed.
 $zipName = "devclean-win-x64-$latestVersion.zip"
 $sumName = "$zipName.sha256"
 
@@ -399,13 +392,6 @@ if (Test-Path $ExePath) {
 if ($ourVersion) {
     Write-Ok "Done: devclean v$ourVersion"
     Write-Host "  $ExePath"
-    Write-Host ""
-    Write-Host "Try:" -ForegroundColor Green
-    Write-Host "  devclean              interactive cleanup"
-    Write-Host "  devclean scan         scan only, delete nothing"
-    Write-Host "  devclean doctor       find broken references"
-    Write-Host ""
-    Write-Host "Open a new terminal window before running devclean."
 } else {
     Write-Err "Install did not finish, $ExePath is missing."
     Write-Host ""
@@ -426,14 +412,11 @@ if ($other -and $other.Source -and ($other.Source -ne $ExePath)) {
     Write-Warn "If you did not install it yourself, remove it."
     Write-Warn "The PyPI project named 'devclean' is a third party package."
 }
-    Write-Host ""
-    Write-Host "Try:" -ForegroundColor Green
-    Write-Host "  devclean              interactive cleanup"
-    Write-Host "  devclean scan         scan only, delete nothing"
-    Write-Host "  devclean doctor       find broken references"
-    Write-Host ""
-    Write-Host "Open a new terminal window before running devclean."
-} else {
-    Write-Ok "Installed, but devclean is not on PATH yet."
-    Write-Host "Open a new terminal window and run: devclean --version"
-}
+
+Write-Host ""
+Write-Host "Try:" -ForegroundColor Green
+Write-Host "  devclean              interactive cleanup"
+Write-Host "  devclean scan         scan only, delete nothing"
+Write-Host "  devclean doctor       find broken references"
+Write-Host ""
+Write-Host "Open a new terminal window before running devclean."

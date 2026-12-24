@@ -29,6 +29,9 @@ jobs:
       - name: 跑测试
         run: python -m pytest -q
 
+      - name: 校验 install.ps1 语法
+        run: python tools/check_ps1.py install.ps1
+
       - name: 打包 exe
         run: python -m PyInstaller devclean.spec --clean --noconfirm
 

@@ -50,28 +50,28 @@ devclean scan
 打开 cmd 或 PowerShell：
 
 ```powershell
-irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
+curl.exe -sSL https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | Out-String -Width 1000 | iex
 ```
 
-> **Windows PowerShell 5.1 先看这里**
->
-> 5.1 的 .NET 默认不启用 TLS 1.2，而 GitHub 只接受 TLS 1.2+，
-> 所以 `irm` 自己就会失败，报「基础连接已经关闭: 接收时发生错误」。
-> 这跟安装器无关，是 PS 5.1 的老毛病——`irm` 是在脚本下载之前执行的，
-> 脚本里再怎么设置也救不了它。
->
-> 在当前窗口启用一次（推荐）：
-> ```powershell
-> [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-> irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
+> 在 **cmd** 里请用这一条（cmd 没有 `iex`）：
+> ```cmd
+> curl.exe -sSL -o %TEMP%\devclean-install.ps1 https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File %TEMP%\devclean-install.ps1
 > ```
+
+> **为什么是 `curl.exe`，而不是常见的 `irm`？**
 >
-> 想永久修好（管理员 PowerShell 执行一次，以后 `irm | iex` 直接可用）：
-> ```powershell
-> New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full\Release" -Name SystemDefaultTlsVersions -Value 0x20000 -PropertyType DWord -Force
-> ```
+> `curl.exe` 从 Windows 10 1803 起就自带，用系统 TLS 栈，
+> 复制即用：不需要任何前缀、不需要装 Python、不需要管理员权限。
 >
-> 用 PowerShell 7 (pwsh) 则不需要任何额外操作。
+> 而 PowerShell 5.1 的 `irm` 走 .NET Framework，默认不启用 TLS 1.2，
+> 它自己就先挂了，报「基础连接已经关闭: 接收时发生错误」——
+> 那是 `irm` 在下载脚本**之前**发生的，脚本内部救不了自己，
+> 所以老写法只能挂一段很难看的前缀。我们直接不用它。
+>
+> 两个小提醒：
+>
+> - 要写全 `curl.exe`。个别机器上 `curl` 指的是 WSL 里的那个。
+> - 需要 Windows 10 1803 或更新的版本（更老的系统没有 `curl.exe`）。
 
 脚本会：
 
@@ -90,13 +90,14 @@ devclean --help
 devclean scan
 ```
 
-> 安全提示：`irm | iex` 是「下载即执行」。
+> 安全提示：上面那行是「下载即执行」。
 > 更稳妥的做法是先下载再检查：
 > ```powershell
-> irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 -OutFile install.ps1
+> curl.exe -sSL -o install.ps1 https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1
 > notepad install.ps1
 > .\install.ps1
 > ```
+> （`Out-String` 那一步只是把脚本拼回一整段，直接下文件再执行就不需要它。）
 
 ### 方式二：从源码装（需要 Python 3.10+）
 

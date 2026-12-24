@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.8.5
+
+安装入口改成一条干净的命令，并修掉一个让用户根本装不上的语法错误。
+
+- **入口改用 `curl.exe`**：
+  ```powershell
+  curl.exe -sSL https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | Out-String -Width 1000 | iex
+  ```
+  不再需要 `[Net.ServicePointManager]::SecurityProtocol = ...` 这种前缀。
+  原因：Windows PowerShell 5.1 走 .NET Framework，默认不启用 TLS 1.2，
+  `irm` 自己就死在「基础连接已经关闭」，而它是在脚本下载**之前**执行的，
+  脚本内部救不了。`curl.exe` 从 Windows 10 1803 起自带，用系统 TLS 栈，
+  不需要任何额外依赖或管理员权限
+- **入口里保留 `Out-String -Width 1000`**：PowerShell 会把原生命令的
+  输出按行拆开，`iex` 会逐行执行，函数定义和 trap 块直接炸；
+  `Out-String` 把它们拼回一整段，`-Width 1000` 防止长行被折断
+- **安装器内部也全部改用 curl.exe**：删掉 `Invoke-WebRequest` /
+  `Invoke-RestMethod`，不再依赖 .NET 的 TLS 默认值
+- **修复 install.ps1 的语法错误**：从「# --- verify ---」往后被整段
+  粘贴了两遍，多出一个 `}`，用户一复制就报语法错误。现在用
+  tree-sitter 真解析器校验，CI 和发布流程都会卡住坏脚本
+- **cmd 用户的等价命令**：
+  ```cmd
+  curl.exe -sSL -o %TEMP%\devclean-install.ps1 https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File %TEMP%\devclean-install.ps1
+  ```
+- **新增 `tools/check_ps1.py`**：无依赖的括号配平检查 +
+  可选的 tree-sitter 真实语法树解析
+- 测试从 119 增加到 124
+
 ## v0.8.4
 
 - 修 CI 同步 assets 分支时产物没进去：dist/ 在 .gitignore 里，

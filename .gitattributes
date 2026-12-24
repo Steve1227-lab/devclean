@@ -1,0 +1,5 @@
+# These files must keep their exact bytes: PowerShell 5.1 reads .ps1 as ANSI
+# when there is no BOM, and CRLF keeps Windows tools happy.
+install.ps1 -text
+*.ps1 -text
+*.bat -text

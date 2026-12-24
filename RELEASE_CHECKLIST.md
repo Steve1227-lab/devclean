@@ -6,7 +6,7 @@ GitHub 账号：**Steve1227-lab**
 发布后用户安装命令：
 
 ```powershell
-irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
+curl.exe -sSL https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | Out-String -Width 1000 | iex
 ```
 
 ---
@@ -130,7 +130,7 @@ git push origin v0.6.1
 **先在你自己机器上试**（不发给别人的时候）：
 
 ```powershell
-irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 -OutFile install.ps1
+curl.exe -sSL -o install.ps1 https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1
 notepad install.ps1          # 眼看一遍再执行
 .\install.ps1
 ```
@@ -167,7 +167,7 @@ https://pypi.org/manage/account/token/
 **安装（无需 Python）：**
 
 ~~~powershell
-irm https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | iex
+curl.exe -sSL https://raw.githubusercontent.com/Steve1227-lab/devclean/main/install.ps1 | Out-String -Width 1000 | iex
 ~~~
 
 **常用命令：**
@@ -212,12 +212,12 @@ PATH 是新开的窗口才生效。关掉 cmd 重开一个。
 $env:Path += ";$env:LOCALAPPDATA\devclean\bin"
 ```
 
-**irm 说找不到 devclean 的压缩包**
+**curl 说找不到 devclean 的压缩包**
 说明还没发 Release。回第 3、4 步推标签。
 
-**irm 下载失败（网络问题）**
+**curl 下载失败（网络问题）**
 手动去 Releases 页下载 `devclean-win-x64.zip`，解压后把
 `devclean.exe` 放进任意 PATH 目录即可。
 
 **想更新到新版本**
-重新跑一次 irm 脚本即可（脚本会检测已安装并提示版本）。
+重新跑一次安装脚本即可（脚本会检测已安装并提示版本）。
