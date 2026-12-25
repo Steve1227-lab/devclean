@@ -90,6 +90,9 @@ class DashboardApp:
         self._total_rows = 0
         self._available = 1
         self._row_of_item: dict[int, int] = {}
+        # 上一次渲染用的尺寸，改了分组结构时要按同样的尺寸重算
+        self._height = 30
+        self._path_limit = 62
         # 行结构（plan）缓存：只算结构，不构造文本
         self._plan: list[tuple] = []
         self._plan_key: tuple[int, int] | None = None
@@ -247,6 +250,8 @@ class DashboardApp:
             version = self.state.version
             mode = self._mode
             path_limit = max(24, int(width * 0.7) - 8)
+            self._height = height
+            self._path_limit = path_limit
             plan, row_of = self._get_plan(path_limit)
             self._total_rows = len(plan)
             self._available = available_rows(height)
@@ -270,7 +275,10 @@ class DashboardApp:
         # 缓存键必须同时包含 version 和 mode：
         # 模式切换（扫描 -> 勾选 -> 确认 -> 清理）不一定伴随 version 变化，
         # 只看 version 会把上一阶段的画面一直留在屏幕上。
-        key = (version, mode, art.art)
+        # 尺寸也要进缓存键：终端窗口一变，内容的行数就变了，
+        # 拿旧尺寸渲染的文本塞进新窗口会把终端撑到滚动，
+        # 屏幕上就会出现一片彩色的残留。
+        key = (version, mode, art.art, width, height)
         with self._lock:
             if key == self._cached_key and self._cached_text:
                 return self._cached_text
@@ -377,6 +385,18 @@ class DashboardApp:
     def _max_scroll(self) -> int:
         return max(0, self._total_rows - self._available)
 
+    def _refresh_plan(self) -> None:
+        """分组结构变了以后立刻重算行结构。
+
+        不重算的话，光标可能落到一个还不在行结构里的条目上，
+        视图就没法把它滚进可视区（表现为光标不见了）。
+        """
+        plan, row_of = self._get_plan(self._path_limit)
+        self._plan = plan
+        self._row_of_item = row_of
+        self._total_rows = len(plan)
+        self._available = available_rows(self._height)
+
     def _keep_cursor_visible(self) -> None:
         """让光标所在行留在视野内。"""
         row = self._row_of_item.get(self.state.cursor)
@@ -410,7 +430,7 @@ class DashboardApp:
         self.state.cursor = candidates[-1] if direction > 0 else candidates[0]
 
     def _scroll_view(self, lines: int) -> None:
-        """滚动视图（滚轮 /翻页）。光标会被拉进视野。"""
+        """滚动视图（滚轮 / 翻页 / 方向键到底）。光标会被拉进视野。"""
         with self._lock:
             new_scroll = max(
                 0, min(self._max_scroll(), self.state.scroll + lines)
@@ -421,6 +441,29 @@ class DashboardApp:
                 self._pull_cursor_into_view(lines)
             self.state.touch()
             self._update_footer()
+
+    def _expand_current_group(self) -> bool:
+        """光标所在分组还藏着条目时，把它展开，让「继续往下走」有东西可走。
+
+        折叠的分组只显示前 N 条，光标走到第 N 条就无处可去了。
+        这时候继续按方向键应该展开，而不是干巴巴地滚视图。
+        """
+        items = self.state.items
+        index = self.state.cursor
+        if not (0 <= index < len(items)):
+            return False
+        category = items[index].category.value
+        if category in self.state.expanded:
+            return False
+        same = [i for i in items if i.category.value == category]
+        if len(same) <= self.state.group_limit:
+            return False
+        self.state.expanded.add(category)
+        self.state.bump_plan()
+        self._refresh_plan()
+        self.state.touch()
+        self._update_footer()
+        return True
 
     def _move(self, delta: int) -> None:
         """上下键：按条目移动光标。"""
@@ -434,8 +477,12 @@ class DashboardApp:
                 pos = 0 if delta > 0 else len(visible) - 1
             new_pos = pos + delta
             if new_pos < 0 or new_pos >= len(visible):
-                # 已经到头/到尾还继续按，就改为滚动视图
-                self._scroll_view(delta * 3)
+                if delta > 0 and self._expand_current_group():
+                    return
+                # 到底了：光标停在最后一个条目上，视图跟着走一点，
+                # 但不要再乱滚（滚到底也没内容了）
+                if delta < 0:
+                    self._scroll_view(delta)
                 return
             self.state.cursor = visible[new_pos]
             self._keep_cursor_visible()

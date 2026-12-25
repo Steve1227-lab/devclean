@@ -218,7 +218,11 @@ def build_plan(state: DashboardState) -> tuple[list[tuple], dict[int, int]]:
         for index in visible:
             row_of_item[index] = len(plan)
             plan.append(("item", index))
+            # 路径和「大小 / 风险」是屏幕上的两行，必须记成两行。
+            # 记成一行的话，滚动按 plan 行算、裁剪按终端行算，
+            # 光标走到窗口底部时会被面板裁掉（表现为光标消失）。
             plan.append(("detail", index))
+            plan.append(("detail_size", index))
         if not expanded and len(indexes) > state.group_limit:
             plan.append(("more", category, len(indexes) - state.group_limit))
     return plan, row_of_item
@@ -278,7 +282,12 @@ def render_plan(
             detail.append(
                 "  " + mid_short_path(item.path, path_limit), style="item.path"
             )
-            detail.append(chr(10))
+            rows.append(detail)
+
+        elif kind == "detail_size":
+            index = entry[1]
+            item = state.items[index]
+            detail = Text()
             size = (
                 human_size(item.size_bytes)
                 if item.size_bytes is not None
@@ -430,11 +439,8 @@ def build_layout(
         right_inner = max(24, int(width * 0.7) - 6)
         body = _item_rows(state, height, path_limit=right_inner - 2)
 
-    if state.footer:
-        footer = Text()
-        footer.append(state.footer, style="hint")
-        body = body + [footer]
-
+    # footer 只在底部单独渲染，不要再塞进右栏内容：
+    # 塞两份会让内容比面板高一行，底部被裁掉。
     right_content = [header] + body
     # footer 单独占底部一行：跟在内容后面会被面板高度裁掉，用户看不到快捷键
     layout["right"].split_column(
